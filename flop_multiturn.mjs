@@ -1,0 +1,491 @@
+// flop_multiturn.mjs（v2，2026-12-22）—— 包在官方 CLI 的 `session run` 外面：同一条通道里连续跑多轮长上下文推理，把通道的 G_n 尽量做满。
+// 规则（链上实测，runtime 1014058 仍然如此）：每次结算的 Agent 凭证 = 通道累计 G_n × 2e-8，上限是托管额。
+// 结算要求 G_n ≤ 通道速率（capGflopsPerSec，取通道快照和矿工当前校准里小的）× 通道已开的区块数，最多算到通道寿命 maxDuration；
+// 超过寿命还没结算就只能退款。所以一条通道最多做到 速率 ×（寿命 − 留给结算的区块）。链上实际约 1.5 秒一块，这里一律按区块算。
+// v2 相比 v1：
+//   1. RPC 读请求断线自动等重连再试（官方 wss 常掉线，SDK 自己不重试，一掉线整个会话就作废）；
+//   2. 第 1 轮就失败 → 立刻退出（不让 SDK 占着名额等到通道到期再付手续费退款；通道留给脚本以后回收）；
+//   3. 每轮材料长度按“这一轮大约跑多少秒”自动调（Windows 的代理会掐断等了约 1 分钟的请求）；
+//   4. 目标用到“寿命 − 结算余量”，最后一轮按剩余额度裁材料；轮次跑完后在本地等够区块数再交回 SDK（SDK 自己等是每秒查链约 10 次）；
+//   5. 每轮耗时、字数、出错原因、断线重试次数都写进统计文件。
+// 用法：node flop_multiturn.mjs <cli.js> <cfg.json> [CLI 参数…；--prompt 的值写 @@MT@@，由 cfg.first 替换]
+import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
+import fs from "node:fs";
+import net from "node:net";
+import tls from "node:tls";
+import http2 from "node:http2";
+import path from "node:path";
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const READ_RE = /^(state_(get|query|call)|chain_get|system_|rpc_methods|payment_)/;
+const NET_RE = /not connected|disconnected from|websocket|abnormal closure|no response received|econnreset|socket hang up|timed? ?out/i;
+const RETRY_RE = /fetch failed|econn|socket|timed? ?out|terminated|aborted|\b(429|500|502|503|504)\b/i;
+const BUSY_RE = /\b429\b|gpu.{0,20}busy|busy|overload|queue.{0,3}full|rate.?limit|queue deadline|deadline exceeded/i;   // 矿工显卡忙 / 排队满：等一下原样再试，不是这一轮本身的问题
+const CONN_RE = /UND_ERR_CONNECT_TIMEOUT|connect timeout|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH/i;   // 连接都没建起来（多半是代理端口一时连不上）：请求没到矿工，等一下原样再试
+let EXIT = code => process.exit(code);
+export const setExit = fn => { EXIT = fn; };
+const errText = e => {
+  const c = e?.cause; const cs = c ? ` [${c.code ?? c.name ?? ""} ${String(c.message ?? "").slice(0, 80)}]` : "";
+  return (String(e?.message ?? e) + cs).slice(0, 300);
+};
+
+/** 给一个 polkadot provider 的读请求加上“断线后等重连再试”。交易提交和订阅不动。 */
+export function resilientSend(send, stats, save, opts = {}) {
+  const tries = opts.tries ?? 14, base = opts.baseMs ?? 2500;
+  return async function (method, params, isCacheable, subscription) {
+    if (subscription || !READ_RE.test(String(method))) return send.call(this, method, params, isCacheable, subscription);
+    for (let i = 0; ; i++) {
+      try { return await send.call(this, method, params, isCacheable); }
+      catch (e) {
+        if (i >= tries || !NET_RE.test(String(e?.message ?? e))) throw e;
+        stats.rpc_retries = (stats.rpc_retries ?? 0) + 1;
+        if (i === 0) { try { save?.(); } catch { /* 不影响推理 */ } }
+        await sleep(Math.min(base * (i + 1), 10_000));        // WsProvider 默认 2.5 秒后自动重连
+      }
+    }
+  };
+}
+
+function patchProvider(provider, stats, save) {
+  if (!provider || provider.__mtResilient || typeof provider.send !== "function") return false;
+  if (Object.getPrototypeOf(provider)?.__mtResilient) return false;       // 类上已经打过补丁
+  provider.send = resilientSend(provider.send, stats, save);
+  provider.__mtResilient = true;
+  return true;
+}
+
+function fastExit(channelId, e) {
+  const hex = channelId instanceof Uint8Array ? "0x" + Buffer.from(channelId).toString("hex") : (typeof channelId === "string" ? channelId : null);
+  const out = {
+    code: "SESSION_FAILED",
+    message: `first turn failed; exited without waiting for the channel deadline: ${errText(e)}` + (hex ? ` (channel ${hex})` : ""),
+    diagnostics: { version: 1, failure: { stage: "session", code: "FIRST_TURN_FAILED" }, recovery: { stage: "left_for_reclaim", code: "SKIPPED", outcome: "unknown" } },
+    channel: hex, recovery: "channel left open; reclaim it after its deadline",
+  };
+  try { fs.writeSync(2, JSON.stringify(out) + "\n"); } catch { /* 写不出去也要退出 */ }
+  EXIT(1);
+}
+
+/** 每轮做完要把“确认”（ack / checkpoint）发给矿工，矿工收到才肯接下一轮。这一步网络出错就重试：
+ *  矿工那边同一份确认可以重复收（SDK miner-host.recordAck：laggy agent re-acks → resume serving）。 */
+const ACK_RETRY_RE = /fetch failed|econn|socket|timed? ?out|terminated|aborted|hang up|busy|\b(429|500|502|503|504|52[0-4])\b/i;
+export function patchAcks(tr, cfg, stats, save) {
+  if (!tr) return;
+  const waits = cfg.ack_waits_s ?? [2, 4, 8, 15, 25];
+  for (const name of ["recordAck", "recordCheckpoint"]) {
+    const f = tr[name];
+    if (typeof f !== "function" || f.__mt) continue;
+    const g = async function (...a) {
+      for (let i = 0; ; i++) {
+        try { return await f.apply(this, a); }
+        catch (e) {
+          const m = errText(e);
+          if (i >= waits.length || !ACK_RETRY_RE.test(m)) throw e;
+          stats.ack_retries = (stats.ack_retries ?? 0) + 1;
+          try { save(); } catch { /* 只是统计 */ }
+          await sleep(waits[i] * 1000 * Number(cfg._wait_scale ?? 1));
+        }
+      }
+    };
+    g.__mt = true; tr[name] = g;
+  }
+}
+
+export function install(CS, cfg, stats, save) {
+  const orig = CS.prototype.chatTurn;
+  let first = true;
+  for (const k of ["per_turn_gn", "per_turn_s", "per_turn_chars", "errors"]) stats[k] ??= [];
+  stats.turns ??= 0; stats.gn ??= "0"; stats.v = 2;
+  CS.prototype.chatTurn = async function (request, pre, persist, off) {
+    if (!first) return orig.call(this, request, pre, persist, off);
+    first = false;
+    const t0 = Date.now();
+    const api = this.cfg?.chain?.chain?.api;
+    try { patchProvider(api?._rpcCore?.provider ?? api?._options?.provider, stats, save); } catch { /* 没有也照常跑 */ }
+    try { patchAcks(this.cfg?.transport, cfg, stats, save); } catch { /* 没有也照常跑 */ }
+    const turn = async (req) => {
+      const ts = Date.now();
+      dbg("turn start", stats.turns + 1, "chars", String(req?.messages?.[0]?.content ?? "").length);
+      const r = await orig.call(this, req, pre, persist, off);
+      dbg("turn ok", stats.turns + 1, Date.now() - ts + "ms", "gN", String(r.gN));
+      stats.turns += 1; stats.per_turn_gn.push(String(r.gN));
+      stats.per_turn_s.push(Math.round((Date.now() - ts) / 100) / 10);
+      stats.per_turn_chars.push(String(req?.messages?.[0]?.content ?? "").length);
+      stats.gn = String(this.aggregateGn()); stats.seconds = Math.round((Date.now() - t0) / 1000); save();
+      return r;
+    };
+    // ---- 第 1 轮（CLI 原样的请求）。失败：矿工显卡忙/排队满 → 通道已经开了，耐心等几次（共约 95 秒）；
+    //      很快就失败的网络错误 → 再试一次；还不行就立刻退出
+    let receipt, tTry = Date.now();
+    try {
+      receipt = await turn(request);
+    } catch (e1) {
+      let err = e1, ok = false;
+      const m1 = errText(e1);
+      const soft = m => (BUSY_RE.test(m) || CONN_RE.test(m)) && !/MaxUnackedGn/i.test(m);
+      const quick = () => (Date.now() - tTry) / 1000 < Number(cfg.first_quick_s ?? 20);   // 很快就被挡回来的才值得等着再试；等了半天才失败的矿工不再耗
+      const waits = soft(m1) && quick() ? (cfg.first_busy_waits_s ?? [5, 10, 20, 30, 30])
+        : ((Date.now() - t0) / 1000 < (cfg.first_retry_within_s ?? 25) && RETRY_RE.test(m1) ? [3] : []);
+      for (const w of waits) {
+        await sleep(w * 1000 * Number(cfg._wait_scale ?? 1));
+        stats.first_tries = (stats.first_tries ?? 1) + 1;
+        tTry = Date.now();
+        try { receipt = await turn(request); ok = true; stats.first_retry = m1; break; }
+        catch (e2) { err = e2; if (!soft(errText(e2)) || !quick()) break; }   // 不是“忙 / 连不上代理”、或者这次等了很久才失败，就不再等
+      }
+      if (!ok) {
+        Object.assign(stats, { stop: "first_fail", error: errText(err), seconds: Math.round((Date.now() - t0) / 1000) }); save();
+        if (cfg.fast_fail !== false) fastExit(this.channelId, err);
+        throw err;
+      }
+    }
+    try {
+      // ---- 读通道：速率、寿命、开通区块、当前区块
+      let cap = null, maxTurns = 1n, maxDur = null, openedAt = null, base = null;
+      const headBlock = async () => {
+        const h = await api.rpc.chain.getFinalizedHead();
+        return BigInt((await api.rpc.chain.getHeader(h)).number.toString());
+      };
+      const blk = { n: null, t: 0, rate: Number(cfg.block_s ?? 1.5) };       // rate = 每块几秒（估计）
+      const refreshBlock = async () => {
+        const n = await headBlock(), t = Date.now();
+        if (blk.n !== null && n > blk.n && t - blk.t > Number(cfg._rate_window_ms ?? 20_000)) {
+          const r = (t - blk.t) / 1000 / Number(n - blk.n);
+          if (r > 0.3 && r < 20) blk.rate = blk.rate * 0.5 + r * 0.5;
+        }
+        if (blk.n === null || n > blk.n) { blk.n = n; blk.t = t; }
+        return n;
+      };
+      const estBlock = () => (blk.n === null ? null : Number(blk.n) + (Date.now() - blk.t) / 1000 / blk.rate);
+      const readChain = async () => {
+        const q = api.query.computeChannel;
+        const [snap, ch, auth] = await Promise.all([q.channelCalibrationSnapshots(this.channelId), q.channels(this.channelId),
+          q.channelAuthoredOpenedAt ? q.channelAuthoredOpenedAt(this.channelId) : null]);
+        const snapCap = snap.isSome ? BigInt(snap.unwrap().capGflopsPerSec.toString()) : null;
+        let curCap = null;
+        const head = await refreshBlock();
+        if (ch.isSome) {
+          const c = ch.unwrap();
+          if (c.sla.maxTurns !== undefined) maxTurns = BigInt(c.sla.maxTurns.toString());
+          maxDur = BigInt(c.sla.maxDuration.toString());
+          openedAt = BigInt(c.openedAt.toString());
+          base = auth && auth.isSome ? BigInt(auth.unwrap().toString()) : openedAt;
+          const burst = await api.query.hwCalibration.benchmarkBurstCaps(c.miner);
+          if (burst.isSome) {
+            const b = burst.unwrap();
+            const lease = BigInt(api.consts.hwCalibration.calibrationLeaseBlocks.toString());
+            if (head < BigInt(b.acceptedAt.toString()) + lease) curCap = BigInt(b.capGflopsPerSec.toString());
+          }
+        }
+        // 和 SDK 结算等待的算法一样：两个都要有，取小的；缺一个 SDK 会当成 0 去退款
+        cap = snapCap !== null && curCap !== null ? (snapCap < curCap ? snapCap : curCap) : null;
+      };
+      for (let attempt = 0; api && attempt < 3; attempt++) {
+        try { await readChain(); break; }
+        catch (e) { if (attempt === 2) throw e; await sleep(4000); }
+      }
+      const price = this.pricePerGn, escrow = this.escrow;
+      const fence = typeof this.cfg?.maxUnackedGn === "bigint" && this.cfg.maxUnackedGn > 0n ? Number(this.cfg.maxUnackedGn) : null;
+      let target = (escrow * BigInt(Math.round((cfg.fill ?? 0.92) * 1000)) / 1000n) / price;
+      let usable = 0n;
+      if (cap === null || cap <= 0n || maxDur === null || base === null) {
+        target = 0n;                                                        // 不知道通道速率：多轮可能结不了算，只做 1 轮
+      } else {
+        usable = maxDur - BigInt(cfg.close_margin_blocks ?? 330);          // 合作结算本身要几分钟（SDK 注释约 4.5 分钟）
+        const cut = BigInt(cfg.max_blocks ?? 2400);
+        if (usable > cut) usable = cut;
+        if (usable < 0n) usable = 0n;
+        if (cap * usable < target) target = cap * usable;
+      }
+      if (BigInt(cfg.max_turns ?? 1024) < maxTurns) maxTurns = BigInt(cfg.max_turns ?? 1024);
+      Object.assign(stats, { target_gn: String(target), cap: cap === null ? null : String(cap), max_turns: String(maxTurns),
+        max_duration: maxDur === null ? null : String(maxDur), usable_blocks: String(usable), price: String(price),
+        fence: fence === null ? null : String(fence), opened_block: base === null ? null : String(base) });
+      save();
+      // ---- 后面的轮次：长度按“每轮目标秒数”自动调，最后一轮按剩余额度裁
+      const head0 = cfg.head ?? "";
+      const full = cfg.full ?? ((cfg.doc ?? "") + (cfg.more ?? []).join(""));
+      const mk = n => head0 + full.slice(0, Math.max(0, Math.floor(n)));
+      const qs = cfg.questions?.length ? cfg.questions : ["用一句话概括上面的内容。"];
+      const budget = Number(cfg.turn_budget_s ?? 90) * 1000;
+      const minDoc = Number(cfg.min_doc_chars ?? 1200);
+      let maxDoc = Math.min(Number(cfg.max_doc_chars ?? 30000), full.length);
+      const maxWall = Number(cfg.max_wall_s ?? 4200) * 1000;
+      const lastTurnBlock = base === null ? 0 : Number(base + usable);
+      let L = Math.max(minDoc, Math.min(maxDoc, stats.per_turn_chars[0] - head0.length || Number(cfg.first_chars ?? 3000)));
+      let lastDt = stats.per_turn_s[0] * 1000;
+      let gpc = Number(stats.per_turn_gn[0]) / Math.max(1, stats.per_turn_chars[0]);      // 每个字大约多少 G_n
+      let fails = 0, totalFails = 0, busyRun = 0, busyTotal = 0;
+      const busyWaits = cfg.busy_waits_s ?? [8, 12, 20, 30, 45, 60, 60, 60];              // 矿工忙：通道已经付过钱，耐心等（一串最多约 5 分钟）
+      for (let i = 1; target > 0n; i++) {
+        if (BigInt(stats.turns) >= maxTurns) { stats.stop = "max_turns"; break; }
+        if (Date.now() - t0 > maxWall) { stats.stop = "time"; break; }
+        if (estBlock() + lastDt / 1000 / blk.rate >= lastTurnBlock) { stats.stop = "deadline"; break; }
+        let next = L;
+        if (lastDt < 0.6 * budget) next = L * 1.5; else if (lastDt > budget) next = L * (budget / lastDt) * 0.9;
+        next = Math.max(minDoc, Math.min(maxDoc, next));
+        const q = qs[i % qs.length], extra = head0.length + q.length + 6;
+        if (fence !== null) next = Math.min(next, fence / (gpc * 1.15) - extra);
+        const fit = Number(target - BigInt(stats.gn)) / (gpc * 1.12) - extra;           // 剩余额度能放多少字（留 12% 估算误差）
+        if (fit < Math.min(minDoc, 800) || next < 300) { stats.stop = "target"; break; }
+        if (next > fit) next = fit;
+        next = Math.floor(next);
+        const prompt = mk(next) + "\n\n问题：" + q;
+        const ts = Date.now();
+        try {
+          receipt = await turn({ ...request, messages: [{ role: "user", content: prompt }] });
+          fails = 0; busyRun = 0; L = next; lastDt = Date.now() - ts;
+          gpc = gpc * 0.3 + (Number(receipt.gN) / Math.max(1, prompt.length)) * 0.7;
+        } catch (e) {
+          const msg = errText(e), dt = Math.round((Date.now() - ts) / 100) / 10;
+          const busy = (BUSY_RE.test(msg) || CONN_RE.test(msg)) && !/MaxUnackedGn/i.test(msg);
+          if (stats.errors.length < 6) stats.errors.push({ turn: stats.turns + 1, chars: next, s: dt, msg: msg.slice(0, 160) });
+          if (busy) {
+            // 矿工显卡忙 / 排队满：不算这一轮本身的失败。等一下原样再试，一串最多等 busyWaits 那么多次；到期检查在循环开头
+            busyRun += 1; busyTotal += 1; stats.busy_waits = busyTotal;
+            if (busyRun > busyWaits.length || busyTotal > Number(cfg.max_busy ?? 24)) { stats.error = msg; stats.stop = "busy"; save(); break; }
+            await sleep(Number(cfg._busy_sleep_ms ?? busyWaits[busyRun - 1] * 1000));
+          } else {
+            fails += 1; totalFails += 1;
+            // 上一轮的确认没送到矿工（ack 失败）时，矿工不会再接新的一轮：不用再试，拿已验证的轮次去结算
+            if (/MaxUnackedGn/i.test(msg) || fails >= 2 || totalFails >= Number(cfg.max_fails ?? 4)) { stats.error = msg; stats.stop = "error"; save(); break; }
+            maxDoc = Math.max(minDoc, Math.floor(next * 0.6)); L = Math.min(L, maxDoc); stats.shrunk = { at_turn: stats.turns + 1, chars: maxDoc };
+          }
+          lastDt = budget;                                                               // 出过错：下一轮不加长
+          save();
+        }
+        if (i % 6 === 0) {
+          try { await readChain(); } catch { /* 估算着用 */ }
+          // 矿工的校准中途没了（过期 / 被作废）：SDK 到时候会按“结不了算”退款。别再往里做，去后面等它恢复
+          if (cap === null || cap <= 0n) { stats.stop = "cap_lost"; stats.cap_lost = 1; save(); break; }
+          if (cap * usable < target) { target = cap * usable; stats.target_gn = String(target); stats.cap = String(cap); save(); }   // 速率变小了：目标跟着降
+        }
+      }
+      // ---- 在本地等到链上允许结算（G_n ≤ 速率 × 已过区块），再交回 SDK（它自己等是每秒查链约 10 次）。
+      //      速率每次都重新读：SDK 结算时用的是“当时”的矿工校准，校准没了它会直接判退款（实测有一条做了 7 轮的通道就这么丢了）。
+      //      所以校准暂时不在时在这里等它恢复，等到快到期才交回去。
+      const gn = this.aggregateGn();
+      if (gn > 0n && base !== null && maxDur !== null) {
+        const tw = Date.now(), last = openedAt + maxDur - BigInt(cfg.handover_blocks ?? 40);
+        const poll = Number(cfg.wait_poll_s ?? 40) * 1000;                               // 不超过 40 秒查一次：有的代理会掐断空闲 50 秒的连接（RPC 的也掐）
+        let lost = 0;
+        for (;;) {
+          let cur;
+          try { await readChain(); cur = blk.n; } catch { break; }                       // 读不到就交给 SDK 处理
+          if (cur >= last) break;                                                        // 快到期了：交回去，该结算结算、该退款退款
+          if (cap === null || cap <= 0n) {
+            lost += 1; stats.cap_lost = lost; save();
+            await sleep(Math.max(Math.min(poll, Number(last - cur) * blk.rate * 500), Number(cfg._min_sleep_ms ?? 3000)));
+            continue;
+          }
+          const need = base + (gn + cap - 1n) / cap + 2n;
+          if (cur >= need) break;
+          const span = need < last ? need - cur : last - cur;                                // 结算条件到不了寿命以内（速率变小了）：也只等到快到期
+          await sleep(Math.min(Math.max(Number(span) * blk.rate * 900, Number(cfg._min_sleep_ms ?? 3000)), poll));
+        }
+        stats.wait_s = Math.round((Date.now() - tw) / 1000);
+        if (cap !== null) stats.cap = String(cap);
+      }
+      stats.block_s = Math.round(blk.rate * 100) / 100;
+    } catch (e) {
+      stats.error = errText(e); stats.stop = stats.stop ?? "error";
+    }
+    stats.seconds = Math.round((Date.now() - t0) / 1000);
+    save();
+    return receipt;                                                         // 之后 CLI 照常确认结算条件、合作结算
+  };
+}
+
+// ---------------------------------------------------------------- HTTP/2 保活（v2.5）
+// 有的代理会掐断约 50 秒没有任何数据的连接：矿工排队 / 算一轮超过 50 秒，这一轮就丢了，
+// 而且矿工那边已经算完、我们没收到回执，整条通道只能提前结算。实测连接上一直有数据就不会被掐（126 秒没断）。
+// 做法：发给矿工的 /session/* 请求改走一条 HTTP/2 连接（经同一个代理 CONNECT），每隔 ping_s 秒发一个 PING 帧（十几个字节）。
+// 矿工端点不支持 HTTP/2、或隧道建不起来 → 原样用 Node 自带的 fetch（和以前完全一样）。只在 cfg.h2_ping_s > 0 时启用。
+const NOH2 = Symbol("no-h2");
+const DBG = process.env.FLOP_MT_DEBUG_LOG || "";
+const dbg = (...a) => { if (DBG) { try { fs.appendFileSync(DBG, new Date().toISOString().slice(11, 23) + " " + a.join(" ") + "\n"); } catch { /* 只是调试 */ } } };
+function proxyFromEnv() {
+  const v = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.ALL_PROXY || process.env.all_proxy;
+  if (!v) return null;
+  try { const u = new URL(v); return u.protocol === "http:" ? u : null; } catch { return null; }
+}
+function connectTunnel(target, proxy, opts) {
+  return new Promise((resolve, reject) => {
+    const port = Number(target.port || 443);
+    const sock = net.connect({ host: proxy.hostname, port: Number(proxy.port || 80) });
+    const timer = setTimeout(() => sock.destroy(new Error("proxy CONNECT timeout")), opts.connect_ms ?? 20000);
+    const done = (err, v) => { clearTimeout(timer); sock.removeAllListeners("data"); err ? (sock.destroy(), reject(err)) : resolve(v); };
+    sock.once("error", e => done(e));
+    sock.once("connect", () => {
+      const auth = proxy.username ? "Proxy-Authorization: Basic " + Buffer.from(decodeURIComponent(proxy.username) + ":" + decodeURIComponent(proxy.password)).toString("base64") + "\r\n" : "";
+      sock.write(`CONNECT ${target.hostname}:${port} HTTP/1.1\r\nHost: ${target.hostname}:${port}\r\n${auth}\r\n`);
+    });
+    let buf = Buffer.alloc(0);
+    sock.on("data", d => {
+      buf = Buffer.concat([buf, d]);
+      const k = buf.indexOf("\r\n\r\n");
+      if (k < 0) { if (buf.length > 16384) done(new Error("proxy CONNECT response too large")); return; }
+      const line = buf.subarray(0, buf.indexOf("\r\n")).toString("latin1");
+      if (!/^HTTP\/1\.[01] 200/.test(line)) return done(new Error("proxy CONNECT " + line.slice(0, 40)));
+      const rest = buf.subarray(k + 4);
+      sock.removeAllListeners("data"); sock.pause();
+      if (rest.length) sock.unshift(rest);
+      const t = tls.connect({ socket: sock, servername: target.hostname, ALPNProtocols: ["h2", "http/1.1"], ...(opts.tls ?? {}) });
+      t.once("error", e => done(e));
+      t.once("secureConnect", () => {
+        if (t.alpnProtocol !== "h2") { t.destroy(); return done(NOH2); }
+        t.removeAllListeners("error"); done(null, t);
+      });
+    });
+  });
+}
+export function makeH2Fetch(origFetch, cfg, stats, save, opts = {}) {
+  const pingMs = Math.max(1, Number(cfg.h2_ping_s)) * 1000 * Number(cfg._wait_scale ?? 1);
+  const ents = new Map();                                   // origin → { session, active, noH2 }
+  const h = stats.h2 = { ok: 0, fallback: 0, err: 0, pings: 0 };
+  const proxy = opts.proxy ?? proxyFromEnv();
+  const alive = e => e?.session && !e.session.closed && !e.session.destroyed && !e.goaway;
+  async function entry(u) {
+    let e = ents.get(u.origin);
+    if (alive(e)) return e;
+    if (e?.noH2) throw NOH2;
+    if (e?.pending) return e.pending;
+    e = { active: 0 }; ents.set(u.origin, e);
+    e.pending = (async () => {
+      try {
+        const tsock = await connectTunnel(u, proxy, opts);
+        const session = http2.connect(u.origin, { createConnection: () => tsock });
+        session.on("error", () => { /* 流自己会报错 */ });
+        session.on("goaway", () => { e.goaway = true; });
+        const timer = setInterval(() => {
+          if (session.closed || session.destroyed) return clearInterval(timer);
+          try { session.ping(() => {}); h.pings += 1; } catch { /* 连接没了，流会报错 */ }
+        }, pingMs);
+        timer.unref?.();
+        session.once("close", () => clearInterval(timer));
+        session.unref();                                      // 没有请求在跑时不拦着进程退出
+        e.session = session; e.goaway = false;
+        dbg("h2 session up", u.host);
+        session.once("close", () => dbg("h2 session closed", u.host));
+        return e;
+      } catch (err) {
+        if (err === NOH2) e.noH2 = true; else ents.delete(u.origin);
+        throw err;
+      } finally { e.pending = null; }
+    })();
+    return e.pending;
+  }
+  function send(e, u, init) {
+    return new Promise((resolve, reject) => {
+      const headers = { ":method": String(init.method ?? "GET").toUpperCase(), ":path": u.pathname + u.search, ":scheme": "https", ":authority": u.host };
+      const src = init.headers instanceof Headers ? Object.fromEntries(init.headers) : (init.headers ?? {});
+      for (const [k, v] of Object.entries(src)) {
+        const lk = k.toLowerCase();
+        if (!["connection", "host", "keep-alive", "transfer-encoding", "upgrade", "proxy-connection", "content-length"].includes(lk)) headers[lk] = String(v);
+      }
+      headers["accept-encoding"] = "identity";                // 不要压缩（这里不解压）
+      headers["user-agent"] ??= "node";
+      const body = init.body == null ? null : (typeof init.body === "string" ? Buffer.from(init.body, "utf8") : Buffer.from(init.body));
+      let settled = false, ctl = null, ended = false, stream, idle = null;
+      const t0 = Date.now(), tag = `${headers[":method"]} ${u.pathname}`;
+      const limitMs = Number(cfg.h2_idle_s ?? 300) * 1000 * Number(cfg._wait_scale ?? 1);   // 和 Node 自带 fetch 一样：5 分钟等不到响应头 / 正文没动静就放弃
+      const arm = () => { clearTimeout(idle); idle = setTimeout(() => { dbg("h2 timeout", tag); try { stream?.close(http2.constants.NGHTTP2_CANCEL); } catch { /* 无妨 */ } if (!settled) fail(new Error("h2 response timeout")); else { try { ctl?.error(new TypeError("terminated")); } catch { /* 已关 */ } } }, limitMs); idle.unref?.(); };
+      const fail = err => { if (settled) return; settled = true; h.err += 1; clearTimeout(idle); dbg("h2 fail", tag, Date.now() - t0 + "ms", errText(err)); reject(Object.assign(new TypeError("fetch failed"), { cause: err })); };
+      const sig = init.signal;
+      const onAbort = () => {
+        const why = sig.reason ?? new DOMException("This operation was aborted", "AbortError");
+        try { stream?.close(http2.constants.NGHTTP2_CANCEL); } catch { /* 已经关了 */ }
+        if (!settled) { settled = true; reject(why); } else { try { ctl?.error(why); } catch { /* 读的人已经走了 */ } }
+      };
+      if (sig?.aborted) return onAbort();
+      try { stream = e.session.request(headers, { endStream: body === null }); } catch (err) { return fail(err); }
+      if (++e.active === 1) e.session.ref();                  // 有请求在跑：别让进程提前退出
+      dbg("h2 send", tag, "body", body?.length ?? 0); arm();
+      sig?.addEventListener("abort", onAbort, { once: true });
+      stream.once("response", hd => {
+        const status = Number(hd[":status"]);
+        dbg("h2 resp", tag, status, Date.now() - t0 + "ms"); arm();
+        if (status >= 300 && status < 400 && init.redirect === "error") { try { stream.close(http2.constants.NGHTTP2_CANCEL); } catch { /* 无妨 */ } return fail(new Error("unexpected redirect")); }
+        const hdrs = new Headers();
+        for (const [k, v] of Object.entries(hd)) if (!k.startsWith(":")) for (const x of [].concat(v)) hdrs.append(k, String(x));
+        const rs = new ReadableStream({
+          start(c) {
+            ctl = c;
+            stream.on("data", d => { arm(); try { c.enqueue(new Uint8Array(d)); } catch { /* 读的人取消了 */ } });
+            stream.once("end", () => {
+              // 连接被掐时 Node 也会发 end（rstCode 是 8 而不是 0）：那是没读完，要报错，不能当成正常结束
+              if (stream.rstCode) { try { c.error(new TypeError("terminated")); } catch { /* 已关 */ } ended = true; return; }
+              ended = true; try { c.close(); } catch { /* 已关 */ }
+            });
+          },
+          cancel() { try { stream.close(http2.constants.NGHTTP2_CANCEL); } catch { /* 无妨 */ } },
+        });
+        settled = true; h.ok += 1;
+        if (h.ok === 1) { try { save(); } catch { /* 只是统计 */ } }
+        resolve(new Response([204, 205, 304].includes(status) ? null : rs, { status, headers: hdrs }));
+      });
+      stream.once("error", err => { if (!settled) fail(err); else if (!ended) { try { ctl?.error(Object.assign(new TypeError("terminated"), { cause: err })); } catch { /* 已关 */ } } });
+      stream.once("close", () => {
+        clearTimeout(idle); dbg("h2 close", tag, "rst", stream.rstCode, Date.now() - t0 + "ms");
+        if (--e.active === 0) { try { e.session.unref(); } catch { /* 连接没了 */ } }
+        sig?.removeEventListener("abort", onAbort);
+        if (!settled) fail(new Error(`stream closed before response (rst ${stream.rstCode})`));
+        else if (!ended) { try { ctl?.error(new TypeError("terminated")); } catch { /* 已关 */ } }
+      });
+      if (body !== null) stream.end(body);
+    });
+  }
+  const want = cfg.h2_paths ? new RegExp(cfg.h2_paths) : /^\/session\//;
+  return async function h2fetch(input, init = {}) {
+    let u = null;
+    try { u = new URL(typeof input === "string" ? input : input?.url); } catch { /* 交给原来的 fetch */ }
+    if (!u || u.protocol !== "https:" || !want.test(u.pathname) || !proxy || typeof input !== "string") { dbg("fetch (orig)", u ? u.host + u.pathname : "?"); return origFetch(input, init); }
+    let e;
+    try { e = await entry(u); }
+    catch (err) {                                             // 还没发出任何请求：退回原来的 fetch，和以前一样
+      h.fallback += 1; if (err !== NOH2) h.last_err = errText(err).slice(0, 120);
+      dbg("h2 fallback", u.host, u.pathname, err === NOH2 ? "no-h2" : errText(err));
+      if (h.fallback === 1) { try { save(); } catch { /* 只是统计 */ } }
+      return origFetch(input, init);
+    }
+    return send(e, u, init);
+  };
+}
+
+/** CLI 还没连链之前，先给它要用的 WsProvider 类打上“读请求断线重试”（开通道前后的查询也受保护）。找不到就算了，install 里还会给实例打。 */
+async function patchWsClass(cliPath, stats, save) {
+  try {
+    const sdkEntry = createRequire(path.resolve(cliPath)).resolve("@flop-labs/sdk");
+    let root = path.dirname(createRequire(sdkEntry).resolve("@polkadot/rpc-provider"));
+    if (path.basename(root) === "cjs") root = path.dirname(root);
+    const { WsProvider } = await import(pathToFileURL(path.join(root, "ws", "index.js")).href);
+    if (typeof WsProvider?.prototype?.send !== "function" || WsProvider.prototype.__mtResilient) return false;
+    WsProvider.prototype.send = resilientSend(WsProvider.prototype.send, stats, save);
+    WsProvider.prototype.__mtResilient = true;
+    return true;
+  } catch { return false; }
+}
+
+async function main() {
+  const [cliPath, cfgPath, ...cliArgs] = process.argv.slice(2);
+  const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+  const stats = { v: 2, turns: 0, gn: "0", per_turn_gn: [], per_turn_s: [], per_turn_chars: [], errors: [], target_gn: null, cap: null,
+                  max_turns: null, max_duration: null, price: null, stop: null, error: null, seconds: 0, rpc_retries: 0, ab: cfg.ab ?? null };
+  const save = () => { try { fs.writeFileSync(cfg.stats, JSON.stringify(stats)); } catch { /* 统计写不进去不影响推理 */ } };
+  save();
+  stats.ws_patched = await patchWsClass(cliPath, stats, save);
+  if (Number(cfg.h2_ping_s) > 0 && proxyFromEnv()) {         // 只在要求时启用；出任何问题都退回 Node 自带的 fetch
+    try { const orig = globalThis.fetch; globalThis.fetch = makeH2Fetch(orig, cfg, stats, save); }
+    catch (e) { stats.h2 = { off: errText(e) }; }
+  }
+  const req = createRequire(path.resolve(cliPath));
+  const sdkRoot = path.resolve(path.dirname(req.resolve("@flop-labs/sdk")), "..", "..");
+  const { ChannelSession } = await import(pathToFileURL(path.join(sdkRoot, "dist", "compute-channel", "session.js")).href);
+  install(ChannelSession, cfg, stats, save);
+  const args = cliArgs.map(a => (a === "@@MT@@" ? cfg.first : a));
+  process.argv = [process.argv[0], path.resolve(cliPath), ...args];
+  await import(pathToFileURL(path.resolve(cliPath)).href);
+}
+
+if (!process.env.FLOP_MT_SELFTEST) await main();

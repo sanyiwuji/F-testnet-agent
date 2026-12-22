@@ -1,0 +1,25 @@
+# 钱包、密码、代理、日志：任何情况下都不要提交
+agent100/
+wallets/
+wallet.json
+.wallet-password
+*password*
+proxies.txt
+nstproxy.txt
+*token*
+*.key
+*.pem
+.env
+.env.*
+
+# 运行环境和运行时文件
+runtime
+*.log
+*.log.*
+*.out
+*.pid
+*.bak*
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db
