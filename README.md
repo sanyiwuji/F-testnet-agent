@@ -74,6 +74,7 @@ LOOP_JOBS=20 ./start.sh
 | `flop_multiturn.mjs` | 让一条通道连续推理多轮，多拿凭证 |
 | `loop_runner.py` | 轮流运行所有钱包 |
 | `flop_hourly_report.py` | 汇报运行情况，只读 |
+| `dashboard/` | 监控网页模板和数据服务，字段和算法见 [dashboard/README.md](dashboard/README.md) |
 | `patch-cli-fee-ceiling.py` | 手续费补丁 |
 | `start.sh` / `start.ps1` | 启动（macOS、Linux / Windows） |
 | `_launch_detached.py`、`keep_awake.py` | Windows 启动时用 |

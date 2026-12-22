@@ -13,6 +13,7 @@ nstproxy.txt
 .env.*
 
 # 运行环境和运行时文件
+dashboard/data/
 runtime
 *.log
 *.log.*

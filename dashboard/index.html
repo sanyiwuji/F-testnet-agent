@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<!--
+  FLOP 监控网页模板：一个文件，不依赖任何外部库。数据来自 GET /api/data，字段说明见同目录 README.md。
+  直接用浏览器打开本文件，或在网址后面加 ?demo，会显示 sample-data.js 里编造的示例数据。
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#0b0b0b" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f9f9f9" media="(prefers-color-scheme: light)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="FLOP 监控">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23257de0'/%3E%3Cpath d='M8 23V17M14 23V12M20 23V15M26 23V8' stroke='%23fff' stroke-width='3.4' stroke-linecap='round'/%3E%3C/svg%3E">
+<title>FLOP 监控</title>
+<style>
+  :root {
+    color-scheme: light;
+    --page: #f9f9f9; --card: #fff; --t1: #191919; --t2: #666; --grid: #e7e7e7; --axis: #c2c2c2; --ring: rgba(11,11,11,.10); --wash: rgba(11,11,11,.05);
+    --m1: #257de0; --m2: #f47230; --m3: #ee7fac; --good: #00b894; --out: #6a4ce2; --mute: #a3a3a3; --muteink: #fff;
+    --st-good: #0aac23; --st-warn: #fbb315; --st-bad: #dc3c3d; --wait: #8a8a8a;
+    --font: system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --page: #0b0b0b; --card: #191919; --t1: #efefef; --t2: #9c9c9c; --grid: #303030; --axis: #474747; --ring: rgba(255,255,255,.10); --wash: rgba(255,255,255,.07);
+      --m1: #338ced; --m2: #e76624; --m3: #e24d8b; --good: #00a888; --out: #9887ef; --mute: #6f6f6f; --wait: #6f6f6f;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body { margin: 0; background: var(--page); color: var(--t1); font: 14px/1.55 var(--font); }
+  button { font: inherit; color: inherit; }
+  :focus-visible { outline: 2px solid var(--m1); outline-offset: 2px; }
+  .wrap { max-width: 1320px; margin: 0 auto; padding: max(14px, env(safe-area-inset-top)) 20px 64px; }
+  header { display: flex; align-items: center; gap: 12px; }
+  header h1 { margin: 0; font-size: 20px; font-weight: 650; }
+  #meta { flex: 1; font-size: 13px; color: var(--t2); }
+  .btn { height: 34px; padding: 0 14px; border-radius: 8px; border: 1px solid var(--ring); background: var(--card); cursor: pointer; }
+  .btn:disabled { opacity: .55; cursor: default; }
+  .filters { position: sticky; top: 0; z-index: 5; display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 0 12px; margin-bottom: 2px; background: var(--page); }
+  .seg { display: inline-flex; padding: 3px; border-radius: 10px; background: var(--wash); }
+  .seg button { min-height: 34px; padding: 0 14px; border: 0; border-radius: 8px; background: none; color: var(--t2); cursor: pointer; white-space: nowrap; }
+  .seg button[aria-pressed="true"] { background: var(--card); color: var(--t1); font-weight: 600; box-shadow: 0 0 0 1px var(--ring); }
+  .grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 14px; }
+  .grid > * { grid-column: span 6; min-width: 0; }
+  h2.sec { margin: 14px 0 -4px; font-size: 16px; font-weight: 650; }
+  .card { border-radius: 14px; background: var(--card); box-shadow: 0 0 0 1px var(--ring); padding: 14px 16px; }
+  .card h3 { margin: 0; font-size: 14px; font-weight: 600; }
+  .card .sub { margin: 1px 0 0; font-size: 12.5px; color: var(--t2); }
+  .legend { display: flex; flex-wrap: wrap; gap: 2px 14px; margin: 8px 0 0; padding: 0; list-style: none; font-size: 12.5px; color: var(--t2); }
+  .legend li { display: inline-flex; align-items: center; gap: 6px; }
+  .legend i { flex: none; width: 10px; height: 10px; border-radius: 3px; }
+  .legend i.ln { width: 14px; height: 3px; border-radius: 2px; }
+  .legend b { color: var(--t1); font-weight: 600; }
+  .plot { margin-top: 8px; position: relative; }
+  .plot svg { display: block; width: 100%; touch-action: pan-y; outline-offset: 4px; border-radius: 4px; }
+  .plot svg:focus { outline: none; } .plot svg:focus-visible { outline: 2px solid var(--m1); }
+  .plot text { font: 11.5px var(--font); fill: var(--t2); font-variant-numeric: tabular-nums; }
+  .none { padding: 26px 0; text-align: center; font-size: 13px; color: var(--t2); }
+  /* 状态 */
+  .status { display: grid; gap: 0; }
+  .status details { border-top: 1px solid var(--grid); }
+  .status details:first-child { border-top: 0; }
+  .status summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 18px; padding: 10px 0; cursor: pointer; list-style: none; }
+  .status details:first-child summary { padding-top: 0; }
+  .status details:last-child:not([open]) summary { padding-bottom: 0; }
+  .status summary::-webkit-details-marker { display: none; }
+  .status summary b { min-width: 74px; font-size: 15px; font-weight: 650; }
+  .lamp { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .lamp svg { flex: none; }
+  .when { margin-left: auto; font-size: 12.5px; color: var(--t2); }
+  .status ul { margin: 0 0 12px; padding: 0; list-style: none; color: var(--t2); }
+  .status ul li { padding: 3px 0; } .status ul li b { color: var(--t1); font-weight: 600; margin-right: 8px; }
+  /* 大数字 */
+  .hero p.num { margin: 2px 0 0; color: var(--t1); font-size: 54px; line-height: 1.1; font-weight: 650; letter-spacing: -.01em; }
+  .hero p { margin: 6px 0 0; color: var(--t2); font-size: 13px; }
+  .tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+  .tile { display: flex; flex-direction: column; }
+  .tile .v { margin: 2px 0 0; font-size: 26px; line-height: 1.25; font-weight: 650; }
+  .tile .d { font-size: 12.5px; color: var(--t2); }
+  .tile svg { display: block; width: 100%; height: 30px; margin-top: auto; padding-top: 6px; box-sizing: content-box; }
+  /* 横条 */
+  .hb { margin-top: 10px; display: grid; gap: 2px; }
+  .hb .r { display: grid; grid-template-columns: minmax(6.5em, 36%) minmax(0, 1fr) 3.6em; gap: 10px; align-items: center; min-height: 28px; border-radius: 6px; }
+  .hb .r:hover { background: var(--wash); }
+  .hb .l { overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; line-height: 1.3; font-size: 13px; }
+  .hb .b { display: flex; gap: 2px; height: 14px; }
+  .hb .b i { height: 100%; min-width: 2px; } .hb .b i:last-child { border-radius: 0 4px 4px 0; }
+  .hb .n { text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
+  /* 分段条 */
+  .whole { margin-top: 10px; } .whole p { display: flex; justify-content: space-between; margin: 0 0 4px; font-size: 13px; color: var(--t2); } .whole p b { color: var(--t1); font-weight: 600; }
+  .sg { display: flex; gap: 2px; height: 28px; }
+  .sg i { border-radius: 4px; min-width: 3px; font-style: normal; font-size: 12px; font-weight: 600; line-height: 28px; padding-left: 7px; color: #fff; white-space: nowrap; overflow: visible; }
+  .sg i.nolab { padding: 0; }
+  /* 对比 */
+  .abg { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px 22px; margin-top: 12px; }
+  .abg h4 { margin: 0 0 4px; font-size: 13px; font-weight: 500; color: var(--t2); }
+  .abg .r { display: grid; grid-template-columns: minmax(0, 1fr) 4.4em; gap: 8px; align-items: center; min-height: 22px; }
+  .abg .r i { display: block; height: 14px; min-width: 2px; border-radius: 0 4px 4px 0; }
+  .abg .r b { font-variant-numeric: tabular-nums; text-align: right; font-weight: 600; }
+  .note { margin: 10px 0 0; font-size: 12.5px; color: var(--t2); }
+  /* 表 */
+  details.card > summary { cursor: pointer; font-weight: 600; list-style: none; display: flex; justify-content: space-between; }
+  details.card > summary::-webkit-details-marker { display: none; }
+  details.card > summary::after { content: "展开"; font-weight: 400; font-size: 12.5px; color: var(--t2); }
+  details.card[open] > summary::after { content: "收起"; }
+  .tw { overflow-x: auto; margin-top: 10px; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { padding: 6px 10px; text-align: right; white-space: nowrap; border-top: 1px solid var(--grid); }
+  thead th { border-top: 0; font-weight: 500; color: var(--t2); font-size: 12.5px; }
+  th:first-child, td:first-child { text-align: left; padding-left: 0; }
+  pre { margin: 10px 0 0; font: 12px/1.6 ui-monospace, "SF Mono", Menlo, Consolas, monospace; color: var(--t2); white-space: pre; overflow-x: auto; }
+  .msg { padding: 14px 16px; border-radius: 14px; background: var(--card); box-shadow: 0 0 0 1px var(--ring); }
+  .busy { opacity: .55; transition: opacity .15s; }
+  #tip { position: fixed; z-index: 20; pointer-events: none; max-width: 270px; padding: 8px 11px; border-radius: 9px; background: var(--card); box-shadow: 0 0 0 1px var(--ring), 0 6px 22px rgba(0,0,0,.22); font-size: 12.5px; visibility: hidden; left: 0; top: 0; }
+  #tip .h { color: var(--t2); margin-bottom: 2px; }
+  #tip .r { display: flex; align-items: center; gap: 7px; }
+  #tip .r i { flex: none; width: 12px; height: 3px; border-radius: 2px; }
+  #tip .r b { font-weight: 650; font-variant-numeric: tabular-nums; }
+  #tip .r span { color: var(--t2); }
+  @media (min-width: 680px) { .grid > .w2, .grid > .w3 { grid-column: span 3; } }
+  @media (min-width: 1000px) { .grid > .w2 { grid-column: span 2; } .grid > .w4 { grid-column: span 4; } }
+  @media (max-width: 999px) { .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } .abg { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 560px) {
+    .wrap { padding-left: 12px; padding-right: 12px; }
+    .grid, .tiles { gap: 10px; }
+    .card { padding: 12px; }
+    .filters { flex-wrap: nowrap; justify-content: space-between; gap: 6px; }
+    .seg button { padding: 0 9px; font-size: 13px; }
+    .hero p.num { font-size: 48px; }
+    .status summary { gap: 4px 14px; }
+    .status summary b { flex: 1; } .when { order: 1; margin-left: 0; } .status summary b { order: 0; }
+    .lamp { order: 3; } .status summary::after { content: ""; order: 2; width: 100%; }
+    .abg { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  }
+  @media (max-width: 359px) { .filters { flex-wrap: wrap; } }
+  @media (prefers-reduced-motion: reduce) { .busy { transition: none; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header><h1>FLOP 监控</h1><div id="meta">加载中…</div><button class="btn" id="refresh" type="button">刷新</button></header>
+  <div class="filters" id="filters" hidden></div>
+  <main id="root" class="grid"></main>
+</div>
+<div id="tip" role="status"></div>
+<script>
+(function () {
+  'use strict';
+  var $ = function (id) { return document.getElementById(id); };
+  var root = $('root'), meta = $('meta'), btn = $('refresh'), filters = $('filters'), tip = $('tip');
+  var HOUR = 3600e3, DATA = null, SEL = 'all', RANGE = 24, plots = [];
+  try { SEL = localStorage.getItem('flop-sel') || 'all'; RANGE = Number(localStorage.getItem('flop-range')) === 48 ? 48 : 24; } catch (_) {}
+  var LVL = { green: '正常', yellow: '注意', red: '异常' };
+  var PALETTE = ['var(--m1)', 'var(--m2)', 'var(--m3)'];   // 每台电脑一种颜色，按名字排序分配；电脑更多就在这里和上面的 --m 变量里加
+  var DEMO = location.protocol === 'file:' || /[?&]demo\b/.test(location.search);
+
+  // ---------- 小工具
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
+  function n0(x) { return x == null || isNaN(x) ? '-' : Math.round(x).toLocaleString('en-US'); }
+  function fd(x, d) { return x == null || isNaN(x) ? '-' : Number(x).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d }); }
+  function fv(x) { return x == null || isNaN(x) ? '-' : fd(x, x >= 10 ? 1 : x >= 1 ? 2 : 3); }
+  function pc(x) { return x == null || isNaN(x) ? '-' : Math.round(x * 100) + '%'; }
+  function sum(a) { return a.reduce(function (s, x) { return s + (x || 0); }, 0); }
+  function bj(ms) { return new Date(ms + 8 * HOUR); }
+  function p2(n) { return String(n).padStart(2, '0'); }
+  function hm(ms) { var d = bj(ms); return p2(d.getUTCHours()) + ':' + p2(d.getUTCMinutes()); }
+  function md(ms) { var d = bj(ms); return (d.getUTCMonth() + 1) + '月' + d.getUTCDate() + '日'; }
+  function span(ms) { return md(ms) + ' ' + hm(ms) + '–' + hm(ms + HOUR); }
+  function colorOf(name) { return PALETTE[DATA.machines.map(function (m) { return m.name; }).sort().indexOf(name)] || 'var(--mute)'; }
+  function lamp(l) {
+    var c = l === 'green' ? 'var(--st-good)' : l === 'yellow' ? 'var(--st-warn)' : l === 'red' ? 'var(--st-bad)' : 'var(--mute)';
+    var s = l === 'yellow' ? '<path d="M7 1.6 13 12.4H1z" fill="' + c + '"/>' : l === 'red' ? '<rect x="1.8" y="1.8" width="10.4" height="10.4" rx="2" fill="' + c + '"/>' : '<circle cx="7" cy="7" r="5.6" fill="' + c + '"/>';
+    return '<svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">' + s + '</svg>';
+  }
+
+  // ---------- 提示框（悬停 / 点按 / 键盘共用）
+  function showTip(x, y, head, rows) {
+    tip.textContent = '';
+    var h = document.createElement('div'); h.className = 'h'; h.textContent = head; tip.appendChild(h);
+    rows.forEach(function (r) {
+      var d = document.createElement('div'); d.className = 'r';
+      if (r.color) { var i = document.createElement('i'); i.style.background = r.color; d.appendChild(i); }
+      var b = document.createElement('b'); b.textContent = r.value; d.appendChild(b);
+      var s = document.createElement('span'); s.textContent = r.name; d.appendChild(s); tip.appendChild(d);
+    });
+    var w = tip.offsetWidth, hh = tip.offsetHeight, X = x + 14, Y = y - hh - 12;
+    if (X + w > innerWidth - 8) X = x - w - 14;
+    if (X < 8) X = Math.max(8, Math.min(innerWidth - w - 8, x - w / 2));
+    if (Y < 8) Y = Math.min(innerHeight - hh - 8, y + 18);
+    tip.style.left = X + 'px'; tip.style.top = Y + 'px'; tip.style.visibility = 'visible';
+  }
+  function hideTip() { tip.style.visibility = 'hidden'; }
+
+  // ---------- 数据：把每台电脑的整点明细对齐到同一排格子
+  function machines() { return DATA.machines.filter(function (m) { return SEL === 'all' || m.name === SEL; }); }
+  function slotsOf() {
+    var now = Date.parse(DATA.now_iso), last = Math.floor(now / HOUR) * HOUR, a = [];
+    for (var i = RANGE - 1; i >= 0; i--) a.push(last - i * HOUR);
+    return a;
+  }
+  function seriesOf(m, key, slots) {
+    var s = m.data.series; if (!s || !s[key]) return slots.map(function () { return null; });
+    var t0 = Date.parse(s.t0), end = Date.parse(m.data.time);
+    return slots.map(function (t) { var i = Math.round((t - t0) / HOUR); return i < 0 || i >= s.n || t > end ? null : s[key][i]; });
+  }
+  function partialOf(m, slots) { var end = Date.parse(m.data.time); return slots.map(function (t) { return t + HOUR > end; }); }
+  function addAll(list) { return list[0].map(function (_, i) { var v = null; list.forEach(function (a) { if (a[i] != null) v = (v || 0) + a[i]; }); return v; }); }
+  function ratio(a, b, min, k) { return a.map(function (x, i) { return x == null || !b[i] || b[i] < min ? null : x / b[i] * (k || 1); }); }
+
+  // ---------- 坐标轴
+  function ticks(max, n) {
+    if (!(max > 0)) return [0, 1];
+    var raw = max / n, mag = Math.pow(10, Math.floor(Math.log(raw) / Math.LN10)), f = raw / mag, st = (f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10) * mag, out = [];
+    for (var v = 0; v < max + st * 0.999; v += st) out.push(Number(v.toPrecision(12)));
+    return out;
+  }
+  function tickFmt(ts) { var st = ts[1] - ts[0], d = st >= 1 ? 0 : Math.min(4, Math.ceil(-Math.log(st) / Math.LN10 - 1e-9) + (String(Number(st.toPrecision(2))).replace(/^0\.0*/, '').length > 1 ? 1 : 0)); return function (v) { return fd(v, d); }; }
+  function xAxis(slots, x, bw, H, W) {
+    var step = RANGE === 24 ? 6 : 12, o = '';
+    slots.forEach(function (t, i) {
+      var h = bj(t).getUTCHours(); if (h % step) return;
+      var cx = x + i * bw + bw / 2; if (cx < x + 14 || cx > W - 14) return;
+      o += '<text x="' + cx.toFixed(1) + '" y="' + (H - 4) + '" text-anchor="middle">' + (h === 0 ? md(t) : p2(h) + ':00') + '</text>';
+    });
+    return o;
+  }
+  function frame(W, H, L, T, B, ts, y, fmt) {
+    return ts.map(function (v) { var yy = Math.round(y(v)) + .5; return '<line x1="' + L + '" x2="' + W + '" y1="' + yy + '" y2="' + yy + '" stroke="var(--' + (v === 0 ? 'axis' : 'grid') + ')"/><text x="' + (L - 7) + '" y="' + (yy + 4) + '" text-anchor="end">' + fmt(Math.abs(v)) + '</text>'; }).join('');
+  }
+  function capRect(x, y, w, h, up) {
+    var r = Math.min(4, w / 2, h); if (h <= 0) return '';
+    return up ? 'M' + x + ' ' + (y + h) + 'V' + (y + r) + 'Q' + x + ' ' + y + ' ' + (x + r) + ' ' + y + 'H' + (x + w - r) + 'Q' + (x + w) + ' ' + y + ' ' + (x + w) + ' ' + (y + r) + 'V' + (y + h) + 'Z'
+      : 'M' + x + ' ' + y + 'V' + (y + h - r) + 'Q' + x + ' ' + (y + h) + ' ' + (x + r) + ' ' + (y + h) + 'H' + (x + w - r) + 'Q' + (x + w) + ' ' + (y + h) + ' ' + (x + w) + ' ' + (y + h - r) + 'V' + y + 'Z';
+  }
+
+  // ---------- 图：柱（可叠、可上下分）和线。spec 存下来，窗口变宽时重画
+  function draw(el) {
+    var sp = el._spec, W = Math.max(220, el.clientWidth), H = sp.h || 190, T = 8, B = 22, slots = sp.slots, n = slots.length, o = '';
+    var hi = 0, lo = 0;
+    if (sp.kind === 'col') slots.forEach(function (_, i) {
+      var u = 0, d = 0; sp.series.forEach(function (s) { var v = s.vals[i] || 0; if (s.down) d += v; else u += v; }); hi = Math.max(hi, u); lo = Math.max(lo, d);
+    }); else sp.series.forEach(function (s) { s.vals.forEach(function (v) { if (v != null) hi = Math.max(hi, v); }); });
+    if (sp.max) hi = sp.max;
+    var ts = ticks(Math.max(hi, lo), sp.kind === 'col' && lo ? 2 : 4), stp = ts[1] - ts[0];
+    if (sp.max) ts = ts.filter(function (v) { return v <= sp.max + 1e-9; });
+    if (lo) { var a = []; for (var v = Math.ceil(lo / stp - 1e-9); v > 0; v--) a.push(-v * stp); ts = a.concat(ts.filter(function (v) { return v - stp < hi - 1e-9; })); }
+    var fmt = sp.tick || tickFmt(ts.filter(function (v) { return v >= 0; }).length > 1 ? ts.filter(function (v) { return v >= 0; }) : [0, stp]);
+    var L = Math.max.apply(null, ts.map(function (v) { return String(fmt(Math.abs(v))).length; })) * 6.6 + 12, top = ts[ts.length - 1], bot = ts[0];
+    var y = function (v) { return T + (top - v) / (top - bot) * (H - T - B); }, bw = (W - L) / n;
+    o += frame(W, H, L, T, B, ts, y, fmt) + xAxis(slots, L, bw, H, W);
+    o += '<rect class="hl" x="0" y="' + T + '" width="' + bw.toFixed(2) + '" height="' + (H - T - B) + '" fill="var(--wash)" visibility="hidden"/>';
+    if (sp.kind === 'col') {
+      var w = Math.min(24, Math.max(2, bw - 2));
+      slots.forEach(function (_, i) {
+        var x = L + i * bw + (bw - w) / 2, up = 0, dn = 0, act = sp.series.filter(function (s) { return s.vals[i] > 0; });
+        act.forEach(function (s) {
+          var v = s.vals[i], same = act.filter(function (k) { return !!k.down === !!s.down; }), lastOne = same[same.length - 1] === s, firstOne = same[0] === s, y1, y2, h;
+          if (s.down) { y1 = y(-dn); y2 = y(-dn - v); dn += v; if (!firstOne) y1 += 2; h = Math.max(1, y2 - y1); o += '<path d="' + (lastOne ? capRect(x, y1, w, h, false) : 'M' + x + ' ' + y1 + 'h' + w + 'v' + h + 'h-' + w + 'Z') + '" fill="' + s.color + '"' + (s.part[i] ? ' opacity=".45"' : '') + '/>'; }
+          else { y1 = y(up + v); y2 = y(up); up += v; if (!firstOne) y2 -= 2; h = Math.max(1, y2 - y1); o += '<path d="' + (lastOne ? capRect(x, y2 - h, w, h, true) : 'M' + x + ' ' + (y2 - h) + 'h' + w + 'v' + h + 'h-' + w + 'Z') + '" fill="' + s.color + '"' + (s.part[i] ? ' opacity=".45"' : '') + '/>'; }
+        });
+      });
+    } else {
+      sp.series.forEach(function (s) {
+        var d = '', on = false, pts = [], lastI = -1;
+        s.vals.forEach(function (v, i) { if (v == null) { on = false; return; } var X = (L + i * bw + bw / 2).toFixed(1), Y = y(v).toFixed(1), alone = (i === 0 || s.vals[i - 1] == null) && (i === n - 1 || s.vals[i + 1] == null); d += (on ? 'L' : 'M') + X + ' ' + Y; on = true; lastI = i; if (alone) pts.push([X, Y]); });
+        o += '<path d="' + d + '" fill="none" stroke="' + s.color + '" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>';
+        if (lastI >= 0) pts.push([(L + lastI * bw + bw / 2).toFixed(1), y(s.vals[lastI]).toFixed(1)]);
+        pts.forEach(function (p) { o += '<circle cx="' + p[0] + '" cy="' + p[1] + '" r="4" fill="' + s.color + '" stroke="var(--card)" stroke-width="2"/>'; });
+      });
+    }
+    el.innerHTML = '<svg height="' + H + '" viewBox="0 0 ' + W + ' ' + H + '" role="img" tabindex="0" aria-label="' + esc(sp.label) + '">' + o + '</svg>';
+    var svg = el.firstChild, hl = svg.querySelector('.hl'), cur = -1;
+    function at(i, px, py) {
+      i = Math.max(0, Math.min(n - 1, i)); cur = i;
+      hl.setAttribute('x', (L + i * bw).toFixed(2)); hl.setAttribute('visibility', 'visible');
+      var b = svg.getBoundingClientRect(), rows = sp.rows ? sp.rows(i) : sp.series.map(function (s) { return { color: s.color, name: s.name, value: s.vals[i] == null ? '没数据' : (sp.fmt || n0)(s.vals[i]) }; });
+      var part = sp.series.filter(function (s) { return s.part && s.part[i] && s.vals[i] != null; });
+      if (part.length) rows = rows.concat([{ name: '这一小时还没统计完', value: '' }]);
+      showTip(px == null ? b.left + L + (i + .5) * bw : px, py == null ? b.top + 40 : py, span(slots[i]), rows);
+    }
+    function mv(e) { var b = svg.getBoundingClientRect(); at(Math.floor((e.clientX - b.left - L) / bw), e.clientX, e.clientY); }
+    function off() { hl.setAttribute('visibility', 'hidden'); cur = -1; hideTip(); }
+    svg.addEventListener('pointermove', mv); svg.addEventListener('pointerdown', mv);
+    svg.addEventListener('pointerleave', function (e) { if (e.pointerType === 'mouse') off(); });
+    svg.addEventListener('blur', off);
+    svg.addEventListener('keydown', function (e) {
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); at(cur < 0 ? n - 1 : cur + (e.key === 'ArrowLeft' ? -1 : 1)); }
+      else if (e.key === 'Escape') off();
+    });
+    el._off = off;
+  }
+  var pend = [];
+  function plot(spec) { pend.push(spec); return '<div class="plot" data-p="' + (pend.length - 1) + '"></div>'; }
+  function legend(items, line) { return '<ul class="legend">' + items.map(function (s) { return '<li><i class="' + (line ? 'ln' : '') + '" style="background:' + s.color + '"></i>' + esc(s.name) + (s.value != null ? ' <b>' + esc(s.value) + '</b>' : '') + '</li>'; }).join('') + '</ul>'; }
+  function card(cls, title, sub, body) { return '<section class="card ' + cls + '"><h3>' + title + '</h3>' + (sub ? '<p class="sub">' + sub + '</p>' : '') + body + '</section>'; }
+  function hasAny(series) { return series.some(function (s) { return s.vals.some(function (v) { return v; }); }); }
+
+  // ---------- 横条排名（多台电脑叠在一起，条尾写合计）
+  function ranked(ms, get, opt) {
+    var tot = {}, who = {}, tips = {};
+    ms.forEach(function (m) { (get(m) || []).forEach(function (r) { var k = String(r[0]).replace(/\s+$/, ''); tot[k] = (tot[k] || 0) + r[1]; (who[k] = who[k] || {})[m.name] = r[1]; (tips[k] = tips[k] || []).push({ m: m.name, n: r[1], extra: r[2] }); }); });
+    var ks = Object.keys(tot).sort(function (a, b) { return tot[b] - tot[a]; }), max = ks.length ? tot[ks[0]] : 0, N = (opt && opt.max) || 7;
+    if (!ks.length) return '<div class="none">' + ((opt && opt.empty) || '没有') + '</div>';
+    if (ks.length > N) { var rest = ks.slice(N - 1), k = '其余 ' + rest.length + ' 种'; tot[k] = 0; who[k] = {}; tips[k] = rest.map(function (r) { tot[k] += tot[r]; ms.forEach(function (m) { who[k][m.name] = (who[k][m.name] || 0) + (who[r][m.name] || 0); }); return { m: '', n: tot[r], extra: r }; }); ks = ks.slice(0, N - 1).concat([k]); max = Math.max(max, tot[k]); }
+    return (ms.length > 1 ? legend(ms.map(function (m) { return { name: m.name, color: colorOf(m.name) }; })) : '') + '<div class="hb">' + ks.map(function (k) {
+      var t = tips[k].map(function (x) { return { c: x.m ? colorOf(x.m) : '', v: n0(x.n), n: (x.m && ms.length > 1 ? x.m + (x.extra ? ' · ' : '') : '') + (x.extra || (x.m && ms.length === 1 ? (opt && opt.unit) || '次' : '')) }; });
+      return '<div class="r" tabindex="0" data-h="' + esc(k) + '" data-t="' + esc(JSON.stringify(t)) + '"><div class="l">' + esc(k) + '</div><div class="b">' + ms.map(function (m) { var v = who[k][m.name]; return v ? '<i style="width:' + (v / max * 100).toFixed(2) + '%;background:' + colorOf(m.name) + '"></i>' : ''; }).join('') + '</div><div class="n">' + n0(tot[k]) + '</div></div>';
+    }).join('') + '</div>';
+  }
+
+  function spark(vals, color) {
+    var v = vals.filter(function (x) { return x != null; }); if (v.length < 3) return '';
+    var mx = Math.max.apply(null, v) || 1, n = v.length;
+    return '<svg viewBox="0 0 120 30" preserveAspectRatio="none" aria-hidden="true">' + v.map(function (x, i) { var h = Math.max(1, x / mx * 28), w = 120 / n; return '<rect x="' + (i * w + w * .12).toFixed(2) + '" y="' + (30 - h).toFixed(2) + '" width="' + (w * .76).toFixed(2) + '" height="' + h.toFixed(2) + '" rx="1" fill="' + (i === n - 1 ? color : 'var(--mute)') + '"' + (i === n - 1 ? '' : ' opacity=".55"') + '/>'; }).join('') + '</svg>';
+  }
+
+  // ---------- 整页
+  function build() {
+    var ms = machines(), slots = slotsOf(), h = ''; pend = [];
+    if (!ms.length) { SEL = 'all'; ms = machines(); }
+    var one = ms.length === 1, D = ms.map(function (m) { return m.data; }), tint = one ? colorOf(ms[0].name) : 'var(--m1)';
+    var G = {}; ['ok', 'ch', 'spent', 'waste', 'v', 'claims', 'amt', 'asks'].forEach(function (k) { G[k] = ms.map(function (m) { return seriesOf(m, k, slots); }); });
+    var part = ms.map(function (m) { return partialOf(m, slots); }), anyPart = slots.map(function (_, i) { return part.some(function (p) { return p[i]; }); });
+    var full = function (arr) { return arr.map(function (v, i) { return anyPart[i] ? null : v; }); };
+    var each = function (k) { return ms.map(function (m, i) { return { name: m.name, color: colorOf(m.name), vals: G[k][i], part: part[i] }; }); };
+    var A = {}; Object.keys(G).forEach(function (k) { A[k] = addAll(G[k]); });
+    var s1 = function (f) { return sum(D.map(f)); };
+
+    // 状态
+    h += '<section class="card"><div class="status">' + ms.map(function (m) {
+      var L = m.data.lights || {};
+      return '<details data-k="st-' + esc(m.name) + '"><summary><b>' + esc(m.name) + '</b>' + [['infer', '推理'], ['faucet', '领水'], ['voucher', '凭证']].map(function (p) { var l = (L[p[0]] || {}).level; return '<span class="lamp">' + lamp(l) + p[1] + (LVL[l] || '无数据') + '</span>'; }).join('') +
+        '<span class="when">' + (m.stale ? '数据没更新，' : '') + m.age_min + ' 分钟前 · 看说明</span></summary><ul>' +
+        [['infer', '推理'], ['faucet', '领水'], ['voucher', '凭证']].map(function (p) { return '<li><b>' + p[1] + '</b>' + esc((L[p[0]] || {}).text) + '</li>'; }).join('') +
+        (m.data.alerts || []).map(function (a) { return '<li><b>提醒</b>' + esc(a) + '</li>'; }).join('') + '</ul></details>';
+    }).join('') + '</div></section>';
+
+    // 大数字 + 四块
+    var chain24 = RANGE === 24 && D.every(function (d) { return d.voucher.d24 != null; }), hero = chain24 ? s1(function (d) { return d.voucher.d24; }) : sum(A.v);
+    var c1 = D.every(function (d) { return d.voucher.d1 != null; }) ? s1(function (d) { return d.voucher.d1; }) : null;
+    h += '<section class="card w2 hero"><h3>最近 ' + RANGE + ' 小时新增凭证</h3><p class="num">' + fd(hero, hero >= 100 ? 0 : hero >= 10 ? 1 : 2) + '</p><p>' + (c1 != null ? '最近 1 小时链上 +' + fv(c1) : '') + '</p><p>' + (chain24 ? '按链上累计算' : '按结算记录算') + ' · 全部累计 ' + n0(s1(function (d) { return d.voucher.total; })) + '</p></section>';
+    var ok1 = s1(function (d) { return d.infer.ok1; }), ch1 = s1(function (d) { return d.infer.c1; }), ok24 = s1(function (d) { return d.infer.ok24; }), ch24 = s1(function (d) { return d.infer.c24; });
+    var amt1 = s1(function (d) { return d.faucet.amt1; }), nf1 = s1(function (d) { return d.faucet.n1; }), bal = D.every(function (d) { return d.balance != null; }) ? s1(function (d) { return d.balance; }) : null;
+    var net = full(A.spent).map(function (v, i) { return v == null ? null : v - (A.amt[i] || 0); }).filter(function (v) { return v != null; }).slice(-6), burn = net.length ? sum(net) / net.length : null;
+    var run = bal == null || burn == null ? '' : burn <= 0 ? '近 6 小时领的比花的多' : '每小时净花约 ' + n0(burn) + '（含暂时锁住的），还能撑约 ' + (bal / burn >= 72 ? Math.round(bal / burn / 24) + ' 天' : Math.round(bal / burn) + ' 小时');
+    var tile = function (t, v, d, s) { return '<section class="card tile"><h3>' + t + '</h3><p class="v">' + v + '</p><p class="d" style="margin:0">' + d + '</p>' + s + '</section>'; };
+    h += '<div class="tiles w4">' +
+      tile('推理成功 · 1 小时', n0(ok1) + ' 次', '24 小时平均 ' + n0(ok24 / 24) + ' 次', spark(full(A.ok).slice(-13), tint)) +
+      tile('通道成功率 · 1 小时', pc(ch1 ? ok1 / ch1 : null), '24 小时 ' + pc(ch24 ? ok24 / ch24 : null), spark(full(ratio(A.ok, A.ch, 5)).slice(-13), tint)) +
+      tile('领到 · 1 小时', n0(amt1) + ' FLOP', n0(nf1) + ' 次', spark(full(A.amt).slice(-13), tint)) +
+      tile('钱包余额合计', bal == null ? '-' : n0(bal), run, '') + '</div>';
+
+    // 产出
+    var who = ms.map(function (m) { return { name: m.name, color: colorOf(m.name) }; }), sR = '最近 ' + RANGE + ' 小时，每柱一小时';
+    var allRows = function (k, f, unit) { return function (i) { var r = ms.map(function (m, j) { return { color: colorOf(m.name), name: m.name, value: G[k][j][i] == null ? '没数据' : f(G[k][j][i]) }; }); if (!one) r.unshift({ name: '合计' + (unit || ''), value: f(A[k][i]) }); return r; }; };
+    h += '<h2 class="sec">产出</h2>';
+    h += card('w3', '每小时新增凭证', sR + '，浅色是还没统计完的', (one ? '' : legend(who)) + plot({ kind: 'col', slots: slots, series: each('v'), fmt: fv, rows: allRows('v', fv), label: '每小时新增凭证，最近一个完整小时 ' + fv(full(A.v).filter(function (x) { return x != null; }).pop()), h: 210 }));
+    var bad = A.ch.map(function (v, i) { return v == null ? null : Math.max(0, v - (A.ok[i] || 0)); });
+    h += card('w3', '每小时推理次数', '只算真正开了通道的', legend([{ name: '成功', color: 'var(--good)' }, { name: '失败', color: 'var(--mute)' }]) + plot({ kind: 'col', slots: slots, series: [{ name: '成功', color: 'var(--good)', vals: A.ok, part: anyPart }, { name: '失败', color: 'var(--mute)', vals: bad, part: anyPart }],
+      rows: function (i) { return [{ color: 'var(--good)', name: '成功', value: n0(A.ok[i]) }, { color: 'var(--mute)', name: '失败', value: n0(bad[i]) }, { name: '成功率', value: pc(A.ch[i] ? A.ok[i] / A.ch[i] : null) }]; }, label: '每小时推理成功和失败次数', h: 210 }));
+
+    // 效率
+    var ln = function (fn, f) { return ms.map(function (m, j) { var v = fn(j).map(function (x, i) { return part[j][i] ? null : x; }), last = v.filter(function (x) { return x != null; }).pop(); return { name: m.name, color: colorOf(m.name), vals: v, value: last == null ? '-' : f(last) }; }); };
+    var line = function (title, sub, sr, f, extra) { return card('w2', title, sub, legend(sr, true) + (hasAny(sr) ? plot(Object.assign({ kind: 'line', slots: slots, series: sr, fmt: f, label: title, h: 170 }, extra || {})) : '<div class="none">这段时间没有推理成功</div>')); };
+    h += '<h2 class="sec">效率</h2>';
+    h += line('每次成功推理拿到的凭证', '数字是最近一个完整小时', ln(function (j) { return ratio(G.v[j], G.ok[j], 3); }, function (v) { return fd(v, 4); }), function (v) { return fd(v, 4); });
+    h += line('通道成功率', '开了通道后跑完并结算的比例', ln(function (j) { return ratio(G.ok[j], G.ch[j], 5); }, pc), pc, { max: 1, tick: pc });
+    h += line('每花 100 FLOP 换到的凭证', '越高越省', ln(function (j) { return ratio(G.v[j], G.spent[j], 20, 100); }, function (v) { return fd(v, 2); }), function (v) { return fd(v, 2); });
+
+    // 对比试验
+    ms.forEach(function (m) {
+      var ab = m.data.ab || {}, b = ab.base, x = ab.h2; if (!b || !x) return;
+      var g = [['照旧', b, 'var(--mute)'], ['连接保活', x, 'var(--good)']], few = Math.min(b.ch, x.ch) < 30;
+      var row = function (t, f, fm) { var v = g.map(function (k) { return f(k[1]); }), mx = Math.max.apply(null, v.map(function (q) { return q || 0; })) || 1; return '<div><h4>' + t + '</h4>' + g.map(function (k, i) { return '<div class="r"><i style="width:' + ((v[i] || 0) / mx * 100).toFixed(1) + '%;background:' + k[2] + '"></i><b>' + fm(v[i]) + '</b></div>'; }).join('') + '</div>'; };
+      h += '<h2 class="sec">对比试验 · ' + esc(m.name) + '</h2>' + card('', '连接保活有没有用', '从 ' + (b.t0 ? md(Date.parse(b.t0)) + ' ' + hm(Math.min(Date.parse(b.t0), Date.parse(x.t0))) : '') + ' 起，随机抽一部分推理打开保活，其余照旧', legend([{ name: '照旧', color: 'var(--mute)', value: b.ch + ' 条通道' }, { name: '连接保活', color: 'var(--good)', value: x.ch + ' 条通道' }]) +
+        '<div class="abg">' + row('通道成功率', function (k) { return k.ch ? k.ok / k.ch : null; }, pc) + row('平均每条通道的凭证', function (k) { return k.ch ? k.v / k.ch : null; }, function (v) { return fd(v, 4); }) + row('每花 100 FLOP 的凭证', function (k) { return k.spent ? k.v / k.spent * 100 : null; }, function (v) { return fd(v, 2); }) + row('第一轮就失败的比例（低的好）', function (k) { return k.ch ? k.ff / k.ch : null; }, pc) + '</div>' +
+        (few ? '<p class="note">少的那组还不到 30 条，先别下结论。</p>' : ''));
+    });
+
+    // 资金与领水
+    h += '<h2 class="sec">FLOP 进出和领水</h2>';
+    h += card('w3', '每小时领到和花掉的 FLOP', '往上是领到，往下是花掉', legend([{ name: '领到', color: 'var(--good)', value: n0(sum(A.amt)) }, { name: '花掉', color: 'var(--out)', value: n0(sum(A.spent)) }]) + plot({ kind: 'col', slots: slots, series: [{ name: '领到', color: 'var(--good)', vals: A.amt, part: anyPart }, { name: '花掉', color: 'var(--out)', vals: A.spent, part: anyPart, down: true }],
+      rows: function (i) { return [{ color: 'var(--good)', name: '领到', value: n0(A.amt[i]) }, { color: 'var(--out)', name: '花掉', value: n0(A.spent[i]) }, { name: '其中失败花掉或锁住', value: n0(A.waste[i]) }]; }, label: '每小时领到和花掉的 FLOP', h: 220 }));
+    h += card('w3', '每小时领水成功次数', '水龙头常常一阵一阵地放', (one ? '' : legend(who)) + plot({ kind: 'col', slots: slots, series: each('claims'), rows: function (i) { var r = allRows('claims', n0)(i); r.push({ name: '请求成功率', value: A.asks[i] ? fd(A.claims[i] / A.asks[i] * 100, 1) + '%' : '-' }); return r; }, label: '每小时领水成功次数', h: 220 }));
+
+    // 钱包
+    h += '<h2 class="sec">钱包现在什么情况</h2>';
+    var stC = [['ok6', '6 小时内推理成功过', 'var(--st-good)'], ['wait', '正常等待', 'var(--wait)'], ['stuck', '超过 6 小时没成功', 'var(--st-bad)']];
+    h += card('w3', '钱包分布', '', legend(stC.map(function (s) { return { name: s[1], color: s[2] }; })) + ms.map(function (m) {
+      var a = m.data.addr || {}, w = m.data.wallets || 1;
+      return '<div class="whole"><p><b>' + esc(m.name) + '</b><span>' + n0(w) + ' 个钱包</span></p><div class="sg">' + stC.map(function (s) { var v = a[s[0]] || 0, q = v / w; return v ? '<i tabindex="0" class="' + (q < .12 ? 'nolab' : '') + '" style="flex:' + v + ' 1 0;background:' + s[2] + '" data-h="' + esc(m.name) + '" data-t="' + esc(JSON.stringify([{ c: s[2], v: n0(v) + ' 个（' + pc(q) + '）', n: s[1] }])) + '" aria-label="' + s[1] + ' ' + n0(v) + ' 个">' + (q < .12 ? '' : pc(q)) + '</i>' : ''; }).join('') + '</div></div>';
+    }).join('') + (function () {
+      var sr = ms.map(function (m) { var mp = {}; (m.history || []).forEach(function (r) { mp[Math.floor(Date.parse(r.t) / HOUR) * HOUR] = r; }); return { name: m.name, color: colorOf(m.name), vals: slots.map(function (t) { var r = mp[t]; return r && r.wallets && r.stuck != null ? r.stuck / r.wallets : null; }) }; });
+      sr.forEach(function (s) { var l = s.vals.filter(function (x) { return x != null; }).pop(); s.value = pc(l); });
+      return sr.some(function (s) { return s.vals.filter(function (x) { return x != null; }).length > 1; }) ? '<h3 style="margin-top:18px">超过 6 小时没成功的比例</h3>' + legend(sr, true) + plot({ kind: 'line', slots: slots, series: sr, fmt: pc, max: 1, tick: pc, label: '卡住的钱包比例走势', h: 150 }) : '';
+    })());
+    h += card('w3', '卡住的原因', '超过 6 小时没成功的钱包，按原因数', ranked(ms, function (m) { return ((m.data.addr || {}).stuck_rows || []).map(function (r) { return [String(r.reason).replace(/^其他：.*/, '其他'), r.n, (r.hours != null ? '已卡约 ' + n0(r.hours) + ' 小时' : '多数从没成功过') + '，余额约 ' + fd(r.balance, 1)]; }); }, { unit: '个钱包', empty: '没有卡住的钱包' }));
+
+    // 原因
+    h += '<h2 class="sec">最近 1 小时哪里没成</h2>';
+    h += card('w2', '推理没成的原因', '指着看花掉多少 FLOP', ranked(ms, function (m) { var w = {}; (m.data.infer.waste_by1 || []).forEach(function (x) { w[x[0]] = x[1]; }); return (m.data.infer.fails1 || []).map(function (f) { return [f[0], f[1], w[f[0]] ? '花掉或锁住 ' + fd(w[f[0]], 1) + ' FLOP' : '没花钱']; }); }));
+    h += card('w2', '领水被拒的原因', '', ranked(ms, function (m) { return m.data.faucet.rejects1; }, { empty: '没有被拒' }));
+    var ed = null, bins = ms.map(function (m) { var v = m.data.vhist; if (v) ed = v.edges; return [m.name, v ? v.n : null]; }).filter(function (b) { return b[1]; });
+    if (ed) {
+      var lab = ed.map(function (e, i) { return (i ? ed[i - 1] + '–' : '不到 ') + e; }).concat(['超过 ' + ed[ed.length - 1]]), tot = lab.map(function (_, i) { return sum(bins.map(function (b) { return b[1][i]; })); }), mx = Math.max.apply(null, tot) || 1;
+      h += card('w2', '单笔推理拿到多少凭证', '最近 24 小时成功的，按大小分档数次数', (bins.length > 1 ? legend(who) : '') + '<div class="hb">' + lab.map(function (l, i) { return '<div class="r" tabindex="0" data-h="' + l + '" data-t="' + esc(JSON.stringify(bins.map(function (b) { return { c: colorOf(b[0]), v: n0(b[1][i]) + ' 次', n: b[0] }; }))) + '"><div class="l">' + l + '</div><div class="b">' + bins.map(function (b) { return b[1][i] ? '<i style="width:' + (b[1][i] / mx * 100).toFixed(2) + '%;background:' + colorOf(b[0]) + '"></i>' : ''; }).join('') + '</div><div class="n">' + n0(tot[i]) + '</div></div>'; }).join('') + '</div>');
+    }
+
+    // 表
+    h += '<h2 class="sec">明细</h2><details class="card" data-k="tbl"><summary>每小时数字</summary><div class="tw"><table><thead><tr><th>北京时间</th><th>凭证</th><th>推理成功</th><th>开了通道</th><th>花掉 FLOP</th><th>领到 FLOP</th><th>领水次数</th></tr></thead><tbody>' +
+      slots.map(function (t, i) { return [t, i]; }).reverse().map(function (q) { var i = q[1]; return '<tr><td>' + md(q[0]) + ' ' + hm(q[0]) + (anyPart[i] ? '（未满）' : '') + '</td><td>' + fd(A.v[i], 3) + '</td><td>' + n0(A.ok[i]) + '</td><td>' + n0(A.ch[i]) + '</td><td>' + n0(A.spent[i]) + '</td><td>' + n0(A.amt[i]) + '</td><td>' + n0(A.claims[i]) + '</td></tr>'; }).join('') + '</tbody></table></div></details>';
+    ms.forEach(function (m) { h += '<details class="card" data-k="txt-' + esc(m.name) + '"><summary>' + esc(m.name) + ' 文字版汇报</summary><pre>' + esc(m.data.text) + '</pre></details>'; });
+    return h;
+  }
+
+  function drawFilters() {
+    var names = DATA.machines.map(function (m) { return m.name; });
+    var seg = function (label, items, cur, k) { return '<div class="seg" role="group" aria-label="' + label + '">' + items.map(function (x) { return '<button type="button" data-' + k + '="' + esc(x[0]) + '" aria-pressed="' + (String(x[0]) === String(cur)) + '">' + esc(x[1]) + '</button>'; }).join('') + '</div>'; };
+    filters.innerHTML = (names.length > 1 ? seg('电脑', [['all', '全部合计']].concat(names.map(function (n) { return [n, n]; })), SEL, 's') : '') + seg('时间范围', [[24, '24 小时'], [48, '48 小时']], RANGE, 'r');
+    filters.hidden = false;
+  }
+  filters.addEventListener('click', function (e) {
+    var b = e.target.closest('button'); if (!b) return;
+    if (b.dataset.s) SEL = b.dataset.s; if (b.dataset.r) RANGE = Number(b.dataset.r);
+    try { localStorage.setItem('flop-sel', SEL); localStorage.setItem('flop-range', String(RANGE)); } catch (_) {}
+    render();
+  });
+
+  function render() {
+    hideTip();
+    meta.textContent = (DEMO ? '示例数据，不是真的 · ' : '') + '北京时间 ' + DATA.now;
+    if (!DATA.machines.length) { filters.hidden = true; root.innerHTML = '<div class="msg">还没有数据。本机第一次统计要等 1 分钟左右，其他电脑要等它们推送过来。</div>'; return; }
+    if (SEL !== 'all' && !DATA.machines.some(function (m) { return m.name === SEL; })) SEL = 'all';
+    var open = {}; root.querySelectorAll('details[data-k]').forEach(function (d) { open[d.dataset.k] = d.open; });
+    drawFilters();
+    var y = scrollY, h = build();
+    root.innerHTML = (DATA.local_error ? '<div class="msg">本机统计出错：' + esc(DATA.local_error) + '</div>' : '') + h;
+    root.querySelectorAll('details[data-k]').forEach(function (d) { if (open[d.dataset.k]) d.open = true; });
+    plots = Array.prototype.slice.call(root.querySelectorAll('.plot'));
+    plots.forEach(function (el) { el._spec = pend[Number(el.dataset.p)]; draw(el); });
+    scrollTo(0, y);
+  }
+
+  // 横条、分段条的提示（事件委托）
+  function rowTip(el, x, y) { var b = el.getBoundingClientRect(); showTip(x == null ? b.left + b.width / 2 : x, y == null ? b.top : y, el.dataset.h, JSON.parse(el.dataset.t).map(function (r) { return { color: r.c, value: r.v, name: r.n }; })); }
+  root.addEventListener('pointermove', function (e) { var r = e.target.closest('[data-t]'); if (r) rowTip(r, e.clientX, e.clientY); else if (!e.target.closest('.plot')) hideTip(); });
+  root.addEventListener('pointerdown', function (e) { var r = e.target.closest('[data-t]'); if (r) rowTip(r, e.clientX, e.clientY); else if (!e.target.closest('.plot')) { hideTip(); plots.forEach(function (p) { if (p._off) p._off(); }); } });
+  root.addEventListener('pointerleave', function (e) { if (e.pointerType === 'mouse') hideTip(); });
+  root.addEventListener('focusin', function (e) { var r = e.target.closest('[data-t]'); if (r && r.matches(':focus-visible')) rowTip(r); });
+  root.addEventListener('focusout', hideTip);
+  addEventListener('scroll', hideTip, { passive: true });
+  var rw = innerWidth, rt = 0;
+  addEventListener('resize', function () { if (innerWidth === rw) return; rw = innerWidth; clearTimeout(rt); rt = setTimeout(function () { plots.forEach(draw); }, 120); });
+
+  function getData() {
+    if (!DEMO) return fetch('/api/data', { cache: 'no-store' }).then(function (r) { return r.json(); });
+    if (window.FLOP_SAMPLE) return Promise.resolve(window.FLOP_SAMPLE);
+    return new Promise(function (ok, no) { var s = document.createElement('script'); s.src = 'sample-data.js'; s.onload = function () { ok(window.FLOP_SAMPLE); }; s.onerror = no; document.head.appendChild(s); });
+  }
+  function load() {
+    root.classList.add('busy');
+    return getData().then(function (d) { DATA = d; render(); })
+      .catch(function (e) { meta.textContent = '读不到数据，监控服务可能没在运行'; if (window.console) console.error(e); }).then(function () { root.classList.remove('busy'); });
+  }
+  btn.addEventListener('click', function () {
+    if (DEMO) { load(); return; }
+    btn.disabled = true; btn.textContent = '重算中…';
+    fetch('/api/refresh', { method: 'POST' }).catch(function () {}).then(function () { setTimeout(function () { load().then(function () { btn.disabled = false; btn.textContent = '刷新'; }); }, 14000); });
+  });
+  load();
+  setInterval(function () { if (document.visibilityState === 'visible') load(); }, 5 * 60 * 1000);
+  document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') load(); });
+})();
+</script>
+</body>
+</html>

@@ -139,6 +139,7 @@ Stop-Process -Id (Get-Content .\loop_runner.pid)         # Windows
 | 想看什么 | 命令或文件 |
 |---|---|
 | 整体情况（只读，可以每小时跑一次） | `python3 flop_hourly_report.py agent100 --name 我的电脑` |
+| 图表版监控网页（可选，用户要才装） | 看 `dashboard/README.md`。网页没有登录，不要暴露到公网 |
 | 所有钱包的地址、代理和余额 | `python3 flop_agent.py wallets --balance` |
 | 某个钱包 | `python3 flop_agent.py status --wallet w001` |
 | 某个钱包可以回收的托管 | `python3 flop_agent.py reclaim --dry-run --wallet w001`（平时会自动回收） |
