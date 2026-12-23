@@ -92,6 +92,110 @@ export function patchAcks(tr, cfg, stats, save) {
   }
 }
 
+// ---------------------------------------------------------------- 证据进度和结算（v2.7，2026-12-23）
+// 矿工要先把“每一轮”的证据各发一笔交易上链（registerSessionEvidence），全部登记完才能结算；链上拥堵时一笔要几十秒到两分钟。
+// 实测（12-23，两台电脑 101 条通道）：请求结算时欠 0–2 笔的丢 7%，欠 7 笔以上的丢三分之二；丢掉的都是推理做完、凭证没到账。
+// 所以：① 边做边看链上登记到第几笔，按速度算，快来不及就停手；② 官方程序只请矿工结算一次、还按 1 秒一块算寿命（实际约 2.3 秒），
+//      提前就放弃了。这里没结算成就隔一会儿再请求，一直等到通道真正到期；③ 等的时候只查通道状态（几百字节），不再每个区块下载约 180 KB 事件。
+export function evCount(v) {
+  try { const a = v?.[0]; if (a && typeof a.length === "number") return a.length; } catch { /* 换一种读法 */ }
+  try { const j = v?.toJSON?.() ?? v; const a = Array.isArray(j) ? j[0] : j?.activations; return Array.isArray(a) ? a.length : null; } catch { return null; }
+}
+/** 还要多少个区块才能登记完。samples：[[区块, 已登记笔数], …]，第一条是通道开的时候（0 笔）。看不出速度返回 null。 */
+export function evNeed(samples, turns, extra = 1) {
+  if (!samples || samples.length < 2) return null;
+  const a = samples[0], z = samples[samples.length - 1], dt = z[0] - a[0];
+  if (dt < 60 || z[1] <= 0 || (z[1] < 4 && dt < 240)) return null;                        // 刚登记一两笔时速度估不准
+  const owed = Math.max(0, turns - z[1]), all = z[1] / dt;
+  let w = null; for (const x of samples) if (x[0] <= z[0] - 120) w = x;
+  const recent = w ? (z[1] - w[1]) / (z[0] - w[0]) : all, r = (all + recent) / 2;
+  return { owed, r, slow: Math.min(all, recent), need: (owed + extra + 2) / r + 25 };                                  // +2：最终记录、TOPLOC 标记；+25：结算那笔
+}
+const closeErr = (code, msg, cause) => Object.assign(new Error(msg, cause ? { cause } : undefined), { code });
+
+export function patchClose(CS, cfg, stats, save, notifyClose) {
+  const orig = CS.prototype.closeCooperative;
+  if (typeof orig !== "function" || typeof notifyClose !== "function") { stats.fix = "no-hook"; return; }
+  const scale = Number(cfg._wait_scale ?? 1), t00 = Number(cfg._t0 ?? Date.now());
+  CS.prototype.closeCooperative = async function (submit, ref = null) {
+    const tr = this.cfg?.transport, api = this.cfg?.chain?.chain?.api, q = api?.query?.computeChannel;
+    if (!tr?.baseUrl || !q?.channels || this.cfg.signAsync) { stats.fix = "skip"; return orig.call(this, submit, ref); }
+    return orig.call(this, claim => ownClose(this, claim, tr, api, q), ref);
+  };
+  async function ownClose(ses, claim, tr, api, q) {
+    const id = claim.channelId, c = stats.close = { asks: 0, ans: [], wait_s: 0 }, tStart = Date.now(), turns = stats.turns || 1;
+    const secs = () => Math.round((Date.now() - tStart) / 1000);
+    const view = async () => {
+      const h = await api.rpc.chain.getFinalizedHead();
+      const n = Number((await api.rpc.chain.getHeader(h)).number.toString()), at = await api.at(h);
+      const raw = await at.query.computeChannel.channels(id);
+      return { n, at, ch: raw.isSome ? raw.unwrap() : null };
+    };
+    const samples = stats._ev ?? [];
+    let v0; for (let i = 0; ; i++) { try { v0 = await view(); break; } catch (e) { if (i >= 3) throw closeErr("RECONCILIATION_UNKNOWN", "settlement state lookup failed", e); await sleep(5000 * scale); } }
+    if (!v0.ch) throw closeErr("RECONCILIATION_UNKNOWN", "channel unavailable at finalized head");
+    const expiry = Number(v0.ch.openedAt.toString()) + Number(v0.ch.sla.maxDuration.toString());
+    const hardMs = t00 + (Number(cfg.hard_s ?? 5700) - 90) * 1000;
+    let last = v0.n, busy = false, nextAsk = 0, errRun = 0, fails = 0, moved = Date.now(), evN = samples.length ? samples[samples.length - 1][1] : 0, evAt = 0;
+    c.owed0 = Math.max(0, turns - evN); c.left0 = expiry - last;
+    const ask = () => {
+      busy = true; c.asks += 1; const t = Date.now();
+      const say = (m, wait) => { if (c.ans.length < 8) c.ans.push(`${secs()}s ${m}`.slice(0, 150)); nextAsk = Date.now() + wait * 1000 * scale; busy = false; save(); };
+      notifyClose(tr.baseUrl, claim, tr.options?.headers ?? {}, AbortSignal.timeout(90_000), tr.options?.requestHeaders)
+        .then(r => { errRun = 0; say(r ? "已提交" : "没结算", r ? 180 : 60); },
+          e => {
+            const m = errText(e);
+            if (/accepted retirement/i.test(m)) return say("已受理", 180);
+            const nd = /too soon/i.test(m) && /needs (\d+)/i.exec(m);                             // 有的矿工要求剩余区块不少于 N 才肯结算；剩得只会越来越少，再请求也没用
+            if (nd) c.needs = Number(nd[1]);
+            errRun += 1; say(m.replace(/^https?:\/\/[^ ]+ → /, ""), /timed? ?out|aborted/i.test(m) && Date.now() - t > 40_000 ? 60 : Math.min(60, 20 * errRun));
+          });
+    };
+    for (;;) {
+      const owed = Math.max(0, turns - evN);
+      if (!busy && c.asks < 30 && Date.now() >= nextAsk) ask();
+      await sleep(Number(cfg.close_poll_s ?? 8) * 1000 * scale);
+      let v; try { v = await view(); fails = 0; } catch (e) { if (++fails >= 8) throw closeErr("RECONCILIATION_UNKNOWN", "settlement state lookup failed", e); continue; }
+      c.wait_s = secs();
+      const st = v.ch ? v.ch.state.type : "Closed";
+      if (st === "Closed") { const r = await findSettled(api, id, claim, last, v.n); c.done = 1; save(); return r; }
+      if (st !== "Open") throw closeErr("RECONCILIATION_UNKNOWN", `channel is ${st}`);
+      last = v.n;
+      if (Date.now() - evAt > 40_000 * scale && q.sessionEvidenceRegistrations) {
+        evAt = Date.now();
+        try {
+          const k = evCount(await v.at.query.computeChannel.sessionEvidenceRegistrations(id));
+          if (k !== null) { if (k > evN) { moved = Date.now(); if (turns - k <= 1 && owed > 1) nextAsk = Math.min(nextAsk, Date.now()); } evN = Math.max(evN, k); samples.push([v.n, k]); }
+        } catch { /* 只是进度 */ }
+        c.owed = Math.max(0, turns - evN); c.ev = evN; save();
+      }
+      if (v.n > expiry + 6) throw closeErr("RECONCILIATION_UNKNOWN", "cooperative settlement was not finalized before the channel expired");
+      const p = evNeed(samples, turns, 0), quit = Date.now() > hardMs ? "time" : c.needs && expiry - v.n < c.needs ? "refused"
+        : c.asks && p && p.owed > 2 && p.need * 0.65 > expiry - v.n ? "evidence"                 // 怎么算都登记不完了：不再占着名额
+          : Date.now() - moved > Number(cfg.close_idle_s ?? 900) * 1000 * scale && c.asks >= 5 ? "idle" : null;
+      if (quit) { c.quit = quit; save(); throw closeErr("RECONCILIATION_UNKNOWN", `stopped waiting for settlement (${quit})`); }
+    }
+  }
+}
+const u8hex = u => "0x" + Buffer.from(u).toString("hex");
+/** 通道已经关了：只在“上次还开着的区块”之后的几块里找结算事件，拿交易号。 */
+async function findSettled(api, id, claim, from, to) {
+  const me = u8hex(id);
+  for (let b = from + 1; b <= to; b++) {
+    const hash = await api.rpc.chain.getBlockHash(b), at = await api.at(hash);
+    for (const { event, phase } of await at.query.system.events()) {
+      if (event.section !== "computeChannel" || !["Settled", "TimedOutRefunded", "ForceOpenExpired", "AuditDataForfeited"].includes(event.method)
+        || String(event.data[0].toHex()).toLowerCase() !== me) continue;
+      const blk = await api.rpc.chain.getBlock(hash), txHash = blk.block.extrinsics[phase.asApplyExtrinsic.toNumber()].hash.toHex();
+      if (event.method !== "Settled") throw closeErr("TERMINAL_OUTCOME", `channel terminal outcome: ${event.method} (transaction ${txHash})`);
+      const aggregateGn = BigInt(event.data[3].toString());
+      if (aggregateGn !== claim.aggregateGn || !event.data[4].isTrue) throw closeErr("RECONCILIATION_UNKNOWN", "finalized settlement does not match the verified claim");
+      return { channelId: id, minerPaid: BigInt(event.data[1].toString()), burned: BigInt(event.data[2].toString()), aggregateGn, cooperative: true, txHash };
+    }
+  }
+  throw closeErr("RECONCILIATION_UNKNOWN", "channel closed but its settlement event was not found");
+}
+
 export function install(CS, cfg, stats, save) {
   const orig = CS.prototype.chatTurn;
   let first = true;
@@ -185,6 +289,31 @@ export function install(CS, cfg, stats, save) {
         try { await readChain(); break; }
         catch (e) { if (attempt === 2) throw e; await sleep(4000); }
       }
+      // 证据进度：每 40 秒看一次链上登记到第几笔（见上面 v2.7 的说明）
+      const evOn = !!cfg.settle_fix && !!api?.query?.computeChannel?.sessionEvidenceRegistrations && base !== null && maxDur !== null;
+      const ev = { s: base === null ? [] : [[Number(base), 0]], at: 0 };
+      if (evOn) Object.defineProperty(stats, "_ev", { value: ev.s, enumerable: false, configurable: true });
+      const evCheck = async () => {
+        if (!evOn || stats.turns < 3) return false;
+        if (Date.now() - ev.at > Number(cfg.ev_poll_s ?? 40) * 1000) {
+          ev.at = Date.now();
+          try {
+            const [v, n] = await Promise.all([api.query.computeChannel.sessionEvidenceRegistrations(this.channelId), refreshBlock()]), k = evCount(v);
+            if (k !== null) ev.s.push([Number(n), k]);
+          } catch { return false; }
+        }
+        const p = evNeed(ev.s, stats.turns, 1);
+        if (!p) {                                                                                  // 还看不出速度：先别欠太多；240 块后仍是 0 笔 = 这家不逐笔登记，照常做
+          const z = ev.s[ev.s.length - 1];
+          return !!z && z[0] - ev.s[0][0] < 240 && stats.turns - z[1] > Number(cfg.ev_first ?? 12);
+        }
+        stats.ev = { n: ev.s[ev.s.length - 1][1], owed: p.owed, s: Math.round(blk.rate / p.r) };                 // s = 大约几秒登记一笔
+        if (p.owed <= 2) return false;
+        const now = estBlock(), hard = now + (Number(cfg._t0 ?? t0) + (Number(cfg.hard_s ?? 5700) - 120) * 1000 - Date.now()) / 1000 / blk.rate;
+        // 登记速度会突然慢两三倍（12-23 实测一条 13 秒变 34 秒，欠 26 笔，最后没赶上）：按较慢的速度算、再打对折、留 200 块，越到后面允许欠的越少
+        const left = Math.min(Number(openedAt + maxDur), hard) - now;
+        return p.owed > Math.max(2, p.slow * (left - Number(cfg.ev_reserve ?? 200)) * Number(cfg.ev_lead ?? 0.5) - 3);
+      };
       const price = this.pricePerGn, escrow = this.escrow;
       const fence = typeof this.cfg?.maxUnackedGn === "bigint" && this.cfg.maxUnackedGn > 0n ? Number(this.cfg.maxUnackedGn) : null;
       let target = (escrow * BigInt(Math.round((cfg.fill ?? 0.92) * 1000)) / 1000n) / price;
@@ -216,12 +345,19 @@ export function install(CS, cfg, stats, save) {
       let L = Math.max(minDoc, Math.min(maxDoc, stats.per_turn_chars[0] - head0.length || Number(cfg.first_chars ?? 3000)));
       let lastDt = stats.per_turn_s[0] * 1000;
       let gpc = Number(stats.per_turn_gn[0]) / Math.max(1, stats.per_turn_chars[0]);      // 每个字大约多少 G_n
-      let fails = 0, totalFails = 0, busyRun = 0, busyTotal = 0;
+      let fails = 0, totalFails = 0, busyRun = 0, busyTotal = 0, evPaused = 0;
       const busyWaits = cfg.busy_waits_s ?? [8, 12, 20, 30, 45, 60, 60, 60];              // 矿工忙：通道已经付过钱，耐心等（一串最多约 5 分钟）
       for (let i = 1; target > 0n; i++) {
         if (BigInt(stats.turns) >= maxTurns) { stats.stop = "max_turns"; break; }
         if (Date.now() - t0 > maxWall) { stats.stop = "time"; break; }
         if (estBlock() + lastDt / 1000 / blk.rate >= lastTurnBlock) { stats.stop = "deadline"; break; }
+        if (await evCheck()) {                                                                     // 再做下去，证据到期前登记不完
+          // 停下来等矿工追上再接着做（有的矿工前面慢、后面成批补）；一直追不上，到了该结算的时间上面的 deadline 会收手
+          if (evPaused < Number(cfg.ev_pause_s ?? 3000)) {
+            evPaused += 20; stats.ev_pause = evPaused; await sleep(Number(cfg._busy_sleep_ms ?? 20_000)); i -= 1; continue;
+          }
+          stats.stop = "evidence"; break;
+        }
         let next = L;
         if (lastDt < 0.6 * budget) next = L * 1.5; else if (lastDt > budget) next = L * (budget / lastDt) * 0.9;
         next = Math.max(minDoc, Math.min(maxDoc, next));
@@ -511,6 +647,7 @@ function spreadOffers(orig, stats) {
 async function main() {
   const [cliPath, cfgPath, ...cliArgs] = process.argv.slice(2);
   const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+  cfg._t0 = Date.now();
   const stats = { v: 2, turns: 0, gn: "0", per_turn_gn: [], per_turn_s: [], per_turn_chars: [], errors: [], target_gn: null, cap: null,
                   max_turns: null, max_duration: null, price: null, stop: null, error: null, seconds: 0, rpc_retries: 0, ab: cfg.ab ?? null };
   const save = () => { try { fs.writeFileSync(cfg.stats, JSON.stringify(stats)); } catch { /* 统计写不进去不影响推理 */ } };
@@ -525,6 +662,13 @@ async function main() {
   const sdkRoot = path.resolve(path.dirname(req.resolve("@flop-labs/sdk")), "..", "..");
   const { ChannelSession } = await import(pathToFileURL(path.join(sdkRoot, "dist", "compute-channel", "session.js")).href);
   install(ChannelSession, cfg, stats, save);
+  if (cfg.settle_fix) {
+    stats.fix = 1;
+    try {
+      const { notifyMinerClose } = await import(pathToFileURL(path.join(sdkRoot, "dist", "compute-channel", "transport-http.js")).href);
+      patchClose(ChannelSession, cfg, stats, save, notifyMinerClose);
+    } catch (e) { stats.fix = "err: " + errText(e).slice(0, 80); }
+  }
   try { await patchTip(sdkRoot, cfg, stats, save); } catch (e) { stats.tip = "err: " + errText(e).slice(0, 80); }
   const args = cliArgs.map(a => (a === "@@MT@@" ? cfg.first : a));
   process.argv = [process.argv[0], path.resolve(cliPath), ...args];

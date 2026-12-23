@@ -152,6 +152,7 @@ Stop-Process -Id (Get-Content .\loop_runner.pid)         # Windows
 | 所有钱包的地址、代理和余额 | `python3 flop_agent.py wallets --balance` |
 | 某个钱包 | `python3 flop_agent.py status --wallet w001` |
 | 某个钱包可以回收的托管 | `python3 flop_agent.py reclaim --dry-run --wallet w001`（平时会自动回收） |
+| 轻量领水程序（打开后才有） | `python3 flop_claimer.py --stats`，日志是 `agent100/light-claim.log` |
 | 总日志 | `run-all-100.log` |
 | 某个钱包的日志 | `agent100/wallets/w001/run.log` |
 
@@ -168,6 +169,16 @@ Stop-Process -Id (Get-Content .\loop_runner.pid)         # Windows
 | `fast_share`、`fast_until`、`fast_escrow` | 让一部分推理（`0.5` 是一半）优先找高速矿工，单次押金最多放宽到 `fast_escrow`，不超过余额的三分之一。到 `fast_until` 自动停，日期自己改 |
 | `long_share`、`long_until` | 让一部分推理优先走长通道：单条时间更长，占名额更久。到 `long_until` 自动停 |
 | `first_chars` | 第一轮发多长的文本（字符）。网络慢的电脑调小一点，第一轮更不容易超时 |
+| `settle_share` | 让一部分推理在结算前先等矿工把每一轮的记录登记上链，矿工没结算就反复请它结算，到通道到期为止。`1.0` 是全部。想减少“推理做完、凭证没到账”时打开；效果还在对比 |
+
+**`agent100/light-claim-config.json`：轻量领水程序（建议打开）**
+
+内容写 `{"enabled": true, "max": 2000}`。打开后，领水交给一个单独的小程序 `flop_claimer.py`：一个进程管全部钱包，每个钱包只签一次名，队伍开门时按水龙头要求的间隔原样重发，比每次都启动官方 CLI 省得多。它由 `flop_agent.py` 自动拉起，不用另外启动；把 `enabled` 改成 `false`，半分钟内停下，领水交回主脚本。每个钱包仍然只走自己的固定代理。
+
+它还会处理“续领窗口”：2026-12-23 下午起，官方查“上次领水”只往回看 21,600 个区块（约 10 小时），更早的续领都回“索引器不可用”。官方没有公告，这是从链上数据看出来的，随时可能变。
+
+- 还在窗口里、花够了的钱包最先领，越快过线越靠前；还没花够的，推理名额也优先给它们，先做一笔小单。
+- 过线的钱包只留 8 个轮流试。有两个能排进队伍，就当官方恢复了，自动全部放开；以后又连续不行，再自动收回来。
 
 **`agent100/ip-plan-config.json`：几个钱包共用一个代理 IP 时的分工**
 
@@ -180,6 +191,7 @@ Stop-Process -Id (Get-Content .\loop_runner.pid)         # Windows
 | 看到什么 | 说明和做法 |
 |---|---|
 | 水龙头忙、`faucet_busy` | 正常，会自动重试 |
+| 续领一直回“索引器不可用”、`indexer_unavailable` | 上次领水离现在超过约 10 小时，官方暂时查不到。只能等官方恢复；余额照样能推理。见“可选功能”里的轻量领水程序 |
 | 没有可用报价、矿工容量满、报价 nonce 被用掉 | 矿工忙，会自动换一个 |
 | 第一轮失败·已快退 | 矿工没回应，这笔托管到期后自动退回 |
 | 余额不够 | 手续费 100 倍时一次推理大约要 2.5 FLOP，等下次领水 |

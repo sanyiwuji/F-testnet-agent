@@ -459,7 +459,7 @@ MT_TURN_BUDGET_S = int(os.environ.get("FLOP_MT_TURN_BUDGET_S") or ("28" if IS_WI
 MT_FIRST_CHARS = int(os.environ.get("FLOP_MT_FIRST_CHARS") or ("3000" if IS_WIN else "6000"))  # 第 1 轮材料长度（字），先短后长
 MT_BLOCK_S = 1.5                                                         # 每块大约几秒（只是初值，启动器会自己量）
 MT_WALL_S = int(MT_MAX_BLOCKS * 1.9) + 300                               # 多轮（含等结算）最长这么多秒
-MT_SESSION_TIMEOUT_S = MT_WALL_S + 900                                   # 多轮模式下等 CLI 的上限（再加合作结算的时间）
+MT_SESSION_TIMEOUT_S = max(MT_WALL_S + 900, int(MT_MAX_BLOCKS * 2.7) + 900)   # 多轮模式下等 CLI 的上限（再加合作结算的时间）；12-23：链上实际约 2.3 秒一块，结算要等到通道真正到期
 MT_SLOW_MINER_S = int(os.environ.get("FLOP_MT_SLOW_MINER_S", str(12 * 3600)))   # 第 1 轮等太久被掐断的矿工，全队这么久不再选
 MT_QUEUE_FULL_S = int(os.environ.get("FLOP_MT_QUEUE_FULL_S") or 900)   # 12-22：第 1 轮矿工显卡排队满（launcher 已等过约 95 秒）→ 全队 15 分钟内不再选它
 MT_H2_PING_S = int(os.environ.get("FLOP_MT_H2_PING_S") or 0)   # 12-22：>0 时发给矿工的请求走 HTTP/2 并每隔这么多秒发一个 PING，
@@ -479,7 +479,7 @@ CAP_STORAGE_PREFIX = "539f98b909cfe8e8302962f85ef79ea25bb3ebca2f8052bb57cc401c98
 CAP_LEASE_BLOCKS = 604800           # hwCalibration.calibrationLeaseBlocks：校准过了这么多区块就失效
 MINER_CAPS_S = 6 * 3600             # 矿工校准算力全队缓存多久
 SESSION_TIMEOUT_S = MAX_DURATION_S + 1200  # 通道寿命 + 结算余量（SDK 注释：测试网关闭约 4.5 分钟）；中途杀掉 CLI 会把通道留在半路
-CLAIM_COOLDOWN_S = 86400
+CLAIM_COOLDOWN_S = int(os.environ.get("FLOP_CLAIM_COOLDOWN_S", "0"))   # 12-23：官方写明续领没有按地址的冷却，实测隔 2.6 小时又领到 24；只剩每个钱包 24 小时最多 100
 MINER_COOLDOWN_S = 6 * 3600     # 失败过的矿工 6 小时内不再选
 CLAIM_RETRY_S = 1               # 同一轮里两次领水请求之间至少隔这么久（秒）；实际等多久按水龙头给的 retryAfter
 FAUCET_BUSY_MIN_S = max(1, int(os.environ.get("FLOP_FAUCET_BUSY_MIN_S", "15")))  # 水龙头入口满（faucet_busy）后至少隔这么久再领
@@ -2553,11 +2553,101 @@ def is_renewal(claims):
     return isinstance(claims, dict) and isinstance(claims.get("last_success"), dict)
 
 
+LIGHT_CLAIM_S = 180          # light-claim.json 超过这么久没更新 = 轻量领水程序没在跑
+
+
+def light_active():
+    """这个钱包现在归轻量领水程序（flop_claimer.py）管：主脚本不再给它领水，免得两边各发一个 nonce。"""
+    d = read_cache_json(BASE_DIR / "light-claim.json", {})
+    try:
+        return isinstance(d, dict) and 0 <= time.time() - float(d.get("at") or 0) < LIGHT_CLAIM_S and wallet_name(WORKDIR) in (d.get("wallets") or ())
+    except (TypeError, ValueError):
+        return False
+
+
+# 12-23：官方查“上次领水”只往回看 21,600 个区块（约 10 小时）：上次领水比这更早的钱包，续领一律回“索引器不可用”。
+# flop_claimer.py 把还在窗口里的钱包写进 refill-window.json；这里只用来排推理的先后。文件没有、过期、或限制已经解除 = 和以前一样。
+REFILL_WINDOW_S = 900
+URGENT = [False]             # 本轮：窗口里、还欠续领那一笔花费 → 推理名额最优先，而且只做普通小单
+
+
+def refill_window(claims=None):
+    """True = 这个钱包还在续领窗口里；False = 已经过线（花了也领不到）；None = 没有限制或不知道。"""
+    d = read_cache_json(BASE_DIR / "refill-window.json", {})
+    try:
+        if not isinstance(d, dict) or not d.get("limit") or not 0 <= time.time() - float(d.get("at") or 0) < REFILL_WINDOW_S:
+            return None
+    except (TypeError, ValueError):
+        return None
+    e = (d.get("in") or {}).get(wallet_name(WORKDIR))
+    if e:
+        return True if not isinstance(e, dict) or e.get("need") is not False else 1      # 1 = 在窗口里，但按链上的到账时间算已经花够了
+    ls = (claims or {}).get("last_success") or {}                # 主脚本自己刚领到、那边还没更新
+    t = parse_time(ls.get("time"))
+    return bool(t and not ls.get("reconcile") and timedelta(0) <= now() - t < timedelta(hours=3))
+
+
+def light_merge(claims):
+    """把轻量领水程序给这个钱包办的结果合并进 last-claim.json（只在拿着钱包锁的时候调用）。返回说明文字列表。"""
+    name, notes = wallet_name(WORKDIR), []
+    for f in sorted((BASE_DIR / "light-claims").glob(f"{name}.*.json")) if (BASE_DIR / "light-claims").is_dir() else []:
+        d = _safe_json(f, {})
+        rec = d.get("rec") if isinstance(d, dict) else None
+        if not isinstance(rec, dict) or not rec.get("nonce") or f.name != f"{name}.{rec['nonce']}.json":
+            continue
+        if not d.get("final") and light_active():
+            continue                                             # 还在排队等结果，归轻量程序
+        nonce, pend = str(rec["nonce"]), claims.get("pending") if isinstance(claims.get("pending"), dict) else {}
+        same = str(pend.get("nonce") or nonce) == nonce
+        if rec.get("result") == "success":
+            _ls = claims.get("last_success") or {}
+            if _ls.get("nonce") == nonce and rec.get("fix_time"):
+                claims["last_success"] = {**_ls, "time": rec["time"]}      # 只是把“什么时候领到的”改成链上的时间
+            elif _ls.get("nonce") != nonce:
+                claims["last_success"] = dict(rec)
+                record_ip_grant(faucet_ip(), name)
+                faucet_note_ok()
+            claims.pop("spend_missing_at", None)
+            claims.pop("refill_needs_fresh_spend", None)
+            claims["next_claim_after"] = claims["next_claim_reason"] = None
+            claims["pending"] = None if rec.get("finalized") else {"nonce": nonce, "created_at": rec.get("time"), "maybe_paid": True,
+                                                                   "not_before": iso(later(now(), PENDING_RECHECK_S))}
+            notes.append(f"轻量领水程序领到 {fmt_amount(rec.get('amount'))} FLOP（{rec.get('time')}）")
+        elif rec.get("result") == "unknown":
+            if same:
+                claims["pending"] = {"nonce": nonce, "created_at": pend.get("created_at") or rec.get("time"), "maybe_paid": True, "not_before": iso(now())}
+            notes.append(f"轻量领水程序的 nonce {nonce} 还没有结果，接着复查")
+        else:
+            if same:
+                claims["pending"] = None
+            if rec.get("reason") == "agent_spend_missing":
+                claims["spend_missing_at"] = rec.get("time")
+            elif str(rec.get("reason") or "").startswith("ip_") and parse_time(rec.get("until")):
+                # 固定 IP / 网段的名额用完：记在 IP 上，主脚本接着按自己的办法领（和它自己被限流时一样）
+                if rec["reason"] == "ip_range_daily_budget":
+                    set_range_block(faucet_range(), parse_time(rec["until"]))
+                else:
+                    set_ip_cooldown(faucet_ip(), parse_time(rec["until"]))
+            elif rec.get("until"):
+                claims["next_claim_after"], claims["next_claim_reason"] = rec["until"], rec.get("reason") or "limited"
+            notes.append(f"轻量领水程序被拒：{rec.get('reason') or rec.get('message')}")
+        claims["last_nonce"] = str(max(_int_or(claims.get("last_nonce")), _int_or(nonce)))
+        claims["history"] = ((claims.get("history") or []) + [rec])[-200:]
+        save_json(CLAIMS, claims)
+        try:
+            f.unlink()
+        except OSError:
+            pass
+    return notes
+
+
 def claim_due(claims, settlements, state=None):
     """不联网判断：这一轮会不会联系水龙头（发新请求或复查 nonce）。返回 (True, "") 或 (False, 原因)。
     规则和 claim_flow 一样：待复查的 nonce 到期才复查；冷却、等待时间没过不领；领过水的钱包要先花够 0.5
     （已经领了第一次水、还没推理的钱包不会去试第二次）；同网段额度用完不领。"""
     t = now()
+    if light_active():
+        return False, "轻量领水程序正在替它排队，这里不重复领"
     pend = claims.get("pending")
     if isinstance(pend, dict) and pend:
         nb = parse_time(pend.get("not_before"))
@@ -2591,6 +2681,9 @@ def claim_flow(pre, claims, settlements, rep):
     """返回值：done / skipped / need_spend / retry。每次调用最多向水龙头发一次请求；
     retry 时要不要在本轮里等着重试，由 claim_until_ok 按水龙头给的等待时间决定。"""
     t = now()
+    if light_active():
+        rep.add("领水：轻量领水程序正在替它排队，这里不重复领")
+        return "skipped"
     pending = claims.get("pending")
     if pending:
         nb = parse_time(pending.get("not_before"))
@@ -2702,7 +2795,7 @@ def do_claim(nonce, claims, rep, reconcile, settlements=None, via=None):
             pending["checks"] = pending.get("checks", 0) + 1
         claims["pending"] = pending
         rep.add(f"  → {why}；保留 nonce {nonce}，{cst(later(t, seconds))} 后复查")
-        if pending["checks"] >= 12:
+        if pending.get("checks", 0) >= 12:
             rep.add("  ⚠ 这个 nonce 已复查 12 次仍无定论，请人工核对链上余额和水龙头记录")
 
     def after(ra, default):
@@ -4405,11 +4498,11 @@ EXTRA_MIN_SLOTS = max(0, int(os.environ.get("FLOP_EXTRA_MIN_SLOTS", "0")))  # �
 FIRST_PRIORITY = os.environ.get("FLOP_FIRST_SPEND_PRIORITY", "1") != "0"
 
 
-def first_spend_waiting():
+def first_spend_waiting(sub=".first-spend-wait"):
     """最近 FIRST_WAIT_S 秒里抢不到名额、排队等着做续领花费的钱包数（不算自己）。"""
     t, n, me = time.time(), 0, wallet_name(WORKDIR)
     try:
-        for p in (BASE_DIR / ".first-spend-wait").iterdir():
+        for p in (BASE_DIR / sub).iterdir():
             try:
                 if p.name != me and 0 <= t - p.stat().st_mtime < FIRST_WAIT_S:
                     n += 1
@@ -4421,16 +4514,24 @@ def first_spend_waiting():
 
 
 def first_wait_mark(on):
-    """排队记号：on=True 记上（刷新时间），False 去掉。"""
-    p = BASE_DIR / ".first-spend-wait" / wallet_name(WORKDIR)
-    try:
-        if on:
-            p.parent.mkdir(mode=0o700, exist_ok=True)
-            p.touch()
-        elif p.exists():
-            p.unlink()
-    except OSError:
-        pass
+    """排队记号：on=True 记上（刷新时间），False 去掉。窗口里的钱包另外在 .urgent-spend-wait/ 也记一份。"""
+    for sub in ((".first-spend-wait", ".urgent-spend-wait") if URGENT[0] or not on else (".first-spend-wait",)):
+        p = BASE_DIR / sub / wallet_name(WORKDIR)
+        try:
+            if on:
+                p.parent.mkdir(mode=0o700, exist_ok=True)
+                p.touch()
+            elif p.exists():
+                p.unlink()
+        except OSError:
+            pass
+
+
+def slots_to_leave(first):
+    """要给别人留几个空名额：窗口里的钱包不用留；其他还欠续领花费的给窗口里的留；其余的给所有排队的留。"""
+    if URGENT[0] or not FIRST_PRIORITY:
+        return 0
+    return min(first_spend_waiting(".urgent-spend-wait" if first else ".first-spend-wait"), max(0, SESSION_SLOTS - EXTRA_MIN_SLOTS))
 
 
 def first_affordable_maybe(claims, settlements):
@@ -4440,6 +4541,9 @@ def first_affordable_maybe(claims, settlements):
     bal = to_dec(st.get("balance")) if isinstance(st, dict) else None
     if bal is None:
         return True
+    _lt, _ut = parse_time((claims.get("last_success") or {}).get("time")), parse_time(st.get("updated_at"))
+    if _lt and (not _ut or _ut < _lt):
+        return True                                              # 状态里的余额是领水之前的：钱已经到了
     g = gas_samples(hours=0.5)
     mult = g[-1][1] if g else None
     esc, _ = min_escrow_for(claims, settlements)
@@ -4460,7 +4564,7 @@ def session_slot(first=True):
         d.mkdir(mode=0o700, exist_ok=True)
     except OSError:
         return True
-    leave = 0 if first or not FIRST_PRIORITY else min(first_spend_waiting(), max(0, SESSION_SLOTS - EXTRA_MIN_SLOTS))
+    leave = slots_to_leave(first)
     got = []
     for i in RNG.sample(range(SESSION_SLOTS), SESSION_SLOTS):
         try:
@@ -4517,7 +4621,7 @@ def scan_ticket(first, take=True):
     n = slots_free()
     if n is None:
         return True
-    leave = 0 if first or not FIRST_PRIORITY else min(first_spend_waiting(), max(0, SESSION_SLOTS - EXTRA_MIN_SLOTS))
+    leave = slots_to_leave(first)
     _SLOT_YIELD[0] = leave if n else 0
     if n <= leave:
         return False
@@ -4590,7 +4694,12 @@ def _inference_flow(addr, state, settlements, rep):
 
     if not wait_for_slot(state, rep):
         return False
-    first = FIRST_PRIORITY and first_affordable_maybe(_claims0, settlements) and (spend_gap(_claims0, settlements) > 0 or ip_hungry())
+    _win, _owe = refill_window(_claims0), spend_gap(_claims0, settlements) > 0
+    _afford = FIRST_PRIORITY and first_affordable_maybe(_claims0, settlements)
+    URGENT[0] = bool(_afford and _owe and _win is True)
+    first = _afford and ((_owe and _win is not False) or ip_hungry())      # 过线的钱包花了也领不到：不再占优先
+    if URGENT[0]:
+        rep.add("推理：还在续领窗口里、还欠续领那一笔：优先做，用普通矿工做一笔小单")
     have_slot = [False]
 
     no_slot = [False]
@@ -4698,7 +4807,7 @@ def _inference_flow(addr, state, settlements, rep):
     elif CUR_SPEND_ALL:
         reserve_why = (f"第二次领水后钱多：分几次花（每次托管最多 {fmt(SESSION_ESCROW)}，剩下的下一轮接着花），"
                        f"选成功率最高的矿工；" + reserve_why)
-    CUR_HIGH_ESCROW[0] = high_escrow_cap(claims_now, settlements, balance) if (CUR_SPEND_ALL and mt_bin()) else None
+    CUR_HIGH_ESCROW[0] = high_escrow_cap(claims_now, settlements, balance) if (CUR_SPEND_ALL and mt_bin() and not URGENT[0]) else None
     if CUR_HIGH_ESCROW[0]:
         reserve_why += (f"；上次领水后托管累计 {fmt(cycle_escrow(claims_now, settlements))}，没到 {fmt(MT_CYCLE_ESCROW)}："
                         f"可以用最低押金到 {fmt(CUR_HIGH_ESCROW[0])} 的矿工（速率更高；续领 = 2 × 托管累计）")
@@ -5020,7 +5129,41 @@ def mt_build(prompts, m, stats_path):
         on = RNG.random() < share
         cfg["h2_ping_s"] = (cfg.get("h2_ping_s") or 15) if on else 0
         cfg["ab"] = "h2" if on else "base"
+    try:   # 12-23 结算补救（启动器 v2.7）：按矿工登记证据的进度走走停停，结算没成就反复请求直到通道到期。mt-overrides.json 写
+        # {"settle_share": 1.0}（可加 "settle_wallets": ["w001"] 只给这几个钱包）；没写 = 关，和以前一样。分组记在 settlements 的 mt.fix 里。
+        fx = float(ov.get("settle_share") or 0)
+    except (TypeError, ValueError):
+        fx = 0.0
+    only = ov.get("settle_wallets")
+    cfg["settle_fix"] = 1 if fx > 0 and RNG.random() < fx and (not isinstance(only, list) or wallet_name(WORKDIR) in only) else 0
+    cfg["hard_s"] = MT_SESSION_TIMEOUT_S
+    nd = close_need(m)
+    if nd and cfg["settle_fix"]:
+        cfg["close_margin_blocks"] = max(_int_or(cfg.get("close_margin_blocks"), MT_CLOSE_MARGIN), nd + 60)
     return cfg
+
+
+def close_need(m):
+    """12-23：这家矿工要求通道至少剩多少个区块才肯结算（close-needs.json，从它拒绝结算时的报错里记下来的）；没记录是 0。"""
+    d = read_cache_json(BASE_DIR / "close-needs.json", {})
+    d = d if isinstance(d, dict) else {}
+    return min(1500, max(_int_or(d.get(str(m.get("miner")))), _int_or(d.get(endpoint_owner(m.get("endpoint"))))))
+
+
+def note_close_need(m, mts):
+    c = (mts or {}).get("close")
+    n = _int_or(c.get("needs")) if isinstance(c, dict) else 0
+    if n <= 0:
+        return
+    try:
+        p = BASE_DIR / "close-needs.json"
+        d = read_cache_json(p, {})
+        d = d if isinstance(d, dict) else {}
+        for k in (str(m.get("miner")), endpoint_owner(m.get("endpoint"))):
+            d[k] = n
+        save_json(p, d)
+    except OSError:
+        pass
 
 
 TIP_MAX = Decimal("0.2")        # 小费再高也不超过这个数
@@ -5048,7 +5191,7 @@ def mt_summary(mts):
     if not mts:
         return None
     out = {k: mts.get(k) for k in ("turns", "gn", "target_gn", "cap", "stop", "error", "seconds")}
-    for k in ("max_duration", "usable_blocks", "wait_s", "rpc_retries", "block_s", "v", "h2", "ack_retries", "busy_waits", "first_tries", "ab", "tip", "open_s", "open_tx_ok"):
+    for k in ("max_duration", "usable_blocks", "wait_s", "rpc_retries", "block_s", "v", "h2", "ack_retries", "busy_waits", "first_tries", "ab", "tip", "open_s", "open_tx_ok", "fix", "ev", "ev_pause", "close"):
         if mts.get(k) is not None:
             out[k] = mts.get(k)
     ts = sorted(float(x) for x in (mts.get("per_turn_s") or []) if isinstance(x, (int, float)))
@@ -5156,6 +5299,8 @@ def long_test_arm(picked):
     没写 long_share、过期、不符合条件都返回 None，行为和以前完全一样。分组记在 settlements 的 lt 里。"""
     ov = read_cache_json(BASE_DIR / "mt-overrides.json", {})
     ov = ov if isinstance(ov, dict) else {}
+    if URGENT[0]:
+        return None
     try:
         share = float(ov.get("long_share") or 0)
     except (TypeError, ValueError):
@@ -5175,6 +5320,8 @@ def fast_test_arm(balance):
     """12-23 高速矿工小样本测试。mt-overrides.json 写 {"fast_share": 0.25, "fast_until": "…", "fast_escrow": 15}：钱多的钱包随机抽 25%，
     押金上限放宽到 fast_escrow（另外不超过余额的三分之一、并至少留 4 FLOP），按“成功率 × 速率”挑矿工；其余照旧。分组记在 settlements 的 arm 里。"""
     FAST[0] = FAST_CAP[0] = None
+    if URGENT[0]:
+        return None
     ov = read_cache_json(BASE_DIR / "mt-overrides.json", {})
     ov = ov if isinstance(ov, dict) else {}
     try:
@@ -5277,6 +5424,11 @@ def run_session(addr, m, settlements, rep, agent_state, prompts):
                  bin=(mt + [str(WORKDIR / "mt-cfg.json")]) if mt else None)
     mts = _safe_json(mt_stats, None) if mt else None
     mts = mts if isinstance(mts, dict) else None
+    note_close_need(m, mts)
+    if mts and isinstance(mts.get("close"), dict):
+        _c = mts["close"]
+        rep.add(f"    结算：请求矿工 {_c.get('asks')} 次，等了 {_c.get('wait_s')} 秒，矿工登记证据 {_c.get('ev', '?')}/{mts.get('turns')} 笔"
+                + (f"；放手原因 {_c['quit']}" if _c.get("quit") else "") + (f"（这家要求至少剩 {_c['needs']} 个区块才肯结算，记下了）" if _c.get("needs") else ""))
     if mts and mts.get("turns"):
         gn = int(mts.get("gn") or 0)
         rep.add(f"    多轮：{mts['turns']} 轮，用时 {mts.get('seconds')} 秒，通道 G_n {gn:,}（目标 {int(mts.get('target_gn') or 0):,}，"
@@ -7526,6 +7678,9 @@ def cmd_run(args):
     addr = load_address()
     state = load_json_or_die(STATE, {})
     claims = load_json_or_die(CLAIMS, {"history": []})
+    _merged = light_merge(claims)
+    for _n in _merged:
+        print(_n)
     settlements = load_json_or_die(SETTLEMENTS, [])
     try:
         refresh_ip_plan()
@@ -7540,6 +7695,9 @@ def cmd_run(args):
             until = idle_until(state, claims, settlements)
         except Exception:  # noqa: BLE001  判断出错就照常跑一轮
             until = None
+        _ra = parse_time(state.get("infer_retry_after"))
+        if until and (any("领到" in x for x in _merged) or (refill_window(claims) is True and spend_gap(claims, settlements) > 0 and (not _ra or _ra <= now()))):
+            until = None                     # 刚领到水、或还在续领窗口里欠着花费：不睡，马上去推理
         if until:
             _idle_alive(until)
             sampled = _idle_gas_sample()
@@ -8574,6 +8732,31 @@ def kick_dash_push():
         pass
 
 
+def kick_light_claim():
+    """12-23：轻量领水程序（flop_claimer.py）没在跑就拉起来。light-claim-config.json 的 enabled 不是 true = 不用。"""
+    c = read_cache_json(BASE_DIR / "light-claim-config.json", {})
+    prog, tick = Path(__file__).resolve().parent / "flop_claimer.py", BASE_DIR / ".light-claim-tick"
+    if not isinstance(c, dict) or not c.get("enabled") or not prog.exists():
+        return
+    u, d = parse_time(c.get("until")), read_cache_json(BASE_DIR / "light-claim.json", {})
+    try:
+        age = time.time() - tick.stat().st_mtime
+    except OSError:
+        age = 1e9
+    if (u and now() >= u) or 0 <= age < 120 or (isinstance(d, dict) and time.time() - float(d.get("at") or 0) < 120):
+        return
+    try:
+        tick.touch()
+        os.utime(tick)
+        env = {k: v for k, v in os.environ.items() if not re.search(r"proxy|password|passphrase|keystore|secret|token|mnemonic", k, re.I)}
+        env["FLOP_AGENT_DIR"] = str(BASE_DIR)
+        kw = {"creationflags": 0x08000000 | 0x00000200} if IS_WIN else {"start_new_session": True}
+        subprocess.Popen([sys.executable, str(prog)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         cwd=str(prog.parent), env=env, **kw)
+    except OSError:
+        pass
+
+
 class _SafeOut:
     """包一层标准输出：写不出去（管道另一头没了）就当写成功，别抛异常。"""
     def __init__(self, s):
@@ -8655,6 +8838,7 @@ def main():
     if args.command == "run":
         kick_cli_update()
         kick_dash_push()
+        kick_light_claim()
     if args.command in ("run", "status", "discover", "add-source", "reclaim"):
         use_wallet_proxy()  # 这些命令要联网：该钱包所有外网请求都走它在 proxies.txt 里的代理，没有就不运行
     {"init": cmd_init, "run": cmd_run, "status": cmd_status, "discover": cmd_discover,
