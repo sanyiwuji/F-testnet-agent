@@ -5,7 +5,7 @@
 环境变量：FLOP_AGENT_DIR（必填）、LOOP_JOBS（同时运行数，默认 40）、LOOP_INTERVAL_S（默认 60）。
 停止：kill $(cat loop_runner.pid)   —— 收到 SIGTERM 后不再启动新的轮次，等进行中的跑完再退出。
 """
-import os, re, signal, subprocess, sys, threading, time
+import json, os, re, signal, subprocess, sys, threading, time
 from datetime import datetime
 from pathlib import Path
 
@@ -43,6 +43,17 @@ def wallets():
     return sorted(d.name for d in root.iterdir() if d.is_dir() and (d / "wallet.json").exists())
 
 
+def paused_wallets():
+    """12-23：ip-plan.json 里停掉的地址（同一个 IP 已有能用的主力）：不启动它们，省 CPU 和并发。文件没有、没开或超过 3 小时没更新 = 都照常跑。"""
+    try:
+        if not json.loads((BASE / "ip-plan-config.json").read_text("utf-8")).get("enabled"):
+            return set()
+        d = json.loads((BASE / "ip-plan.json").read_text("utf-8"))
+        return set(d.get("paused") or ()) if 0 <= time.time() - float(d.get("at") or 0) < 3 * 3600 else set()
+    except (OSError, ValueError, TypeError, AttributeError):
+        return set()
+
+
 def run_one(name):
     t0 = time.time()
     env = dict(os.environ, PYTHONUNBUFFERED="1")
@@ -75,13 +86,16 @@ def main():
     due = {n: time.time() + i * gap for i, n in enumerate(names)}  # 错开启动，避免同一秒涌向水龙头
     running = set()
     cv = threading.Condition()
-    scan = {"t": time.time()}
+    scan = {"t": time.time(), "paused": paused_wallets()}
 
     def rescan():
         """每 30 秒重新扫描钱包目录：后来加进来的钱包也会被跑到（已有的不受影响）。"""
         if time.time() - scan["t"] < 30:
             return
         scan["t"] = time.time()
+        old, scan["paused"] = scan["paused"], paused_wallets()
+        if len(old) != len(scan["paused"]):
+            log(f"停领的地址 {len(old)} → {len(scan['paused'])} 个（同 IP 已有主力）")
         try:
             for n in wallets():
                 if n not in due:
@@ -97,12 +111,12 @@ def main():
                 while not stop.is_set():
                     rescan()
                     t = time.time()
-                    ready = [n for n in due if n not in running and due[n] <= t]
+                    ready = [n for n in due if n not in running and due[n] <= t and n not in scan["paused"]]
                     if ready:
                         pick = min(ready, key=lambda n: due[n])
                         running.add(pick)
                         break
-                    nxt = min((due[n] for n in due if n not in running), default=t + 5)
+                    nxt = min((due[n] for n in due if n not in running and n not in scan["paused"]), default=t + 5)
                     cv.wait(timeout=max(0.5, min(5, nxt - t)))
                 if pick is None:
                     return

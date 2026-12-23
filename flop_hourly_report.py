@@ -68,7 +68,7 @@ def infer_cat(inf, blk):
     m = re.search(r"上一轮没推理成功（(.*)），", s)
     if m:
         s = m.group(1)
-    rules = [("CLI 版本太旧", "CLI 太旧"), ("排队", "排队等推理名额"), ("全队同时在推理", "排队等推理名额"),
+    rules = [("先攒着", "ok:先攒着（花够了，等续领）"), ("CLI 版本太旧", "CLI 太旧"), ("排队", "排队等推理名额"), ("全队同时在推理", "排队等推理名额"),
              ("名额先让给", "排队等推理名额"), ("还没领到第一次水", "等第一次领水"), ("付不起", "余额不够"),
              ("不足", "余额不够"), ("手续费倍数涨到", "余额不够"), ("超过官方 CLI", "手续费超上限"),
              ("通道仍未关闭", "通道还没关"), ("进行中的通道", "通道还没关"), ("卡住的通道", "通道还没关"), ("结果未知", "结果待核对"),
@@ -136,6 +136,25 @@ def slot(t):
     return i if 0 <= i < SER_N else None
 
 
+_ipp = jload(os.path.join(BASE, "ip-plan.json"), {}) if (jload(os.path.join(BASE, "ip-plan-config.json"), {}) or {}).get("enabled") else {}
+PAUSED = set((_ipp or {}).get("paused") or ()) & set(wallets)     # 12-23：同 IP 已有主力、停掉领水的地址：不算进“卡住”
+wallets = [w for w in wallets if w not in PAUSED]
+WI = {}                                   # 每个钱包的简况，拼成“每个 IP 的情况”给监控网页
+
+
+def in_session(p, last_rec):
+    """这个钱包现在是不是正在推理：开始推理时写 mt-cfg.json，做完才记进 settlements。"""
+    try:
+        a = os.path.getmtime(os.path.join(p, "mt-cfg.json"))
+    except OSError:
+        return False
+    try:
+        b = max(a, os.path.getmtime(os.path.join(p, "mt-stats.json")))
+    except OSError:
+        b = a
+    return a > (last_rec.timestamp() if last_rec else 0) and NOW.timestamp() - b < 2700
+
+
 for w in wallets:
     p = os.path.join(W, w)
     st = jload(os.path.join(p, "state.json"), {}) or {}
@@ -153,15 +172,18 @@ for w in wallets:
     if "CLI 版本太旧" in blk and rt and rt >= h1:
         cli_old_w += 1
     # 推理记录
-    last_ok = None
+    last_ok = last_rec = None; v24w = 0.0
     for s in jload(os.path.join(p, "settlements.json"), []) or []:
         if not isinstance(s, dict):
             continue
         t = ptime(s.get("time"))
         if not t:
             continue
+        last_rec = max(last_rec, t) if last_rec else t
         if s.get("ok"):
             last_ok = max(last_ok, t) if last_ok else t
+            if t >= h24:
+                v24w += num((s.get("mt") or {}).get("gn")) * 2e-8 if isinstance(s.get("mt"), dict) else 0.0
         i_ = slot(t)
         if i_ is not None:
             m_ = s.get("mt") if isinstance(s.get("mt"), dict) else {}
@@ -226,6 +248,7 @@ for w in wallets:
     succ = [x for x in hist if x.get("result") == "success"]
     if lc.get("last_success") and lc["last_success"] not in succ:
         succ.append(lc["last_success"])
+    WI[w] = {"b": bal, "run": in_session(p, last_rec), "rt": rt, "ok": last_ok, "v": v24w, "got": bool(succ), "cat": cat[3:] if cat.startswith("ok:") else cat}
     created = ptime(st.get("created_at"))
     is_new = (created and created >= NOW - timedelta(hours=72)) or not succ
     first_succ = min((ptime(x.get("time")) for x in succ if ptime(x.get("time"))), default=None)
@@ -375,8 +398,32 @@ elif mt and avg_v < 0.01:
 else:
     v_vou = ("🟢", v_txt)
 
+def cli_update_note():
+    """CLI 自动升级（cli-upgrade/cli_autoupdate.py）的结果：平时不显示，刚升级过或需要人看时才出一条提醒。"""
+    try:
+        with open(os.path.join(BASE, "cli-update-status.json"), encoding="utf-8") as f:
+            c = json.load(f)
+        ago = lambda k: (NOW - datetime.fromisoformat(c[k])).total_seconds() / 3600 if c.get(k) else 1e9
+        if ago("checked_at") > 3:
+            return f"CLI 自动检查已经 {min(ago('checked_at'), 999):.0f} 小时没跑，要看一下"
+        if c.get("state") in ("waiting", "blocked", "failed", "attention", "rolled_back"):
+            return f"CLI：{c.get('message')}"
+        if int(c.get("errors") or 0) >= 6:
+            return f"CLI 自动检查连续 {c['errors']} 次连不上官方"
+        if os.path.exists(os.path.join(BASE, "mt-off.txt")):
+            return "CLI 升级后多轮推理接口变了，暂时只做单轮，要适配"
+        if ago("switched_at") <= 24:
+            return f"CLI 已自动升级到 {c.get('cli')}（{datetime.fromisoformat(c['switched_at']).astimezone(CST):%m-%d %H:%M} 北京）" + ("，核对正常" if c.get("verified") else "")
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return ""
+
+
 # 其他提醒（最多 3 条，不重复结论里的）
 A = []
+CLI_UP = cli_update_note()
+if CLI_UP:
+    A.append(CLI_UP)
 if N and reported1 < 0.8 * N:
     A.append(f"1h 内只有 {reported1}/{N} 个钱包跑过一轮：runner 停了、卡住，或钱包太多轮不过来")
 if S["waste1"] > 10:
@@ -390,8 +437,47 @@ big = sorted(stuck.items(), key=lambda kv: -len(kv[1]))
 if big and N and len(big[0][1]) > 0.2 * N and big[0][0] != "CLI 太旧":
     A.append(f"{len(big[0][1])} 个钱包（{pct(len(big[0][1]), N)}）卡在“{big[0][0]}”")
 
+def ip_rows():
+    """每个 IP 一行：编号、状态（run 正在推理 / ok 正常 / wait 等续领 / bad 有问题 / stop 停了）、主力地址和余额、原因、同 IP 其他地址。不含代理地址。"""
+    out, broke, start = [], (_ipp or {}).get("broke") or {}, set((_ipp or {}).get("starter") or ())
+    for names in (_ipp or {}).get("ips") or []:
+        ws = [n for n in names if n in WI]
+        got = [n for n in ws if WI[n]["got"]]
+        m = max(got, key=lambda n: WI[n]["b"]) if got else None
+        run = [n for n in ws if WI[n]["run"]]
+        oks = [WI[n]["ok"] for n in ws if WI[n]["ok"]]
+        rts = [WI[n]["rt"] for n in ws if WI[n]["rt"]]
+        lo, lr = max(oks) if oks else None, max(rts) if rts else None
+        fed = bool(lo and lo >= h24)
+        if run:
+            s, r = "run", "正在推理（" + "、".join(run) + "）"
+        elif not lr or NOW - lr > timedelta(hours=4):
+            s, r = "stop", "停了：超过 4 小时没跑过一轮"
+        elif not m:
+            q = next((n for n in names if n in start), None)
+            s, r = "bad", "没有一个地址领到过水" + (f"，{q} 在排队领" if q else "")
+        elif WI[m]["b"] < 1.9:
+            s, r = ("bad", "亏空：没钱，也没花够续领") if names[0] in broke else ("wait", "花够了，等续领")
+        elif fed:
+            s, r = "ok", WI[m]["cat"]
+        elif WI[m]["cat"][:3] in ("先攒着", "已花够"):
+            s, r = "wait", "花够了，等续领（超过 24 小时没出凭证）"
+        else:
+            s, r = "bad", "有钱，但 24 小时没出过凭证：" + WI[m]["cat"]
+        g = re.search(r"(\d+)", names[0])
+        out.append({"n": int(g.group(1)) if g else len(out) + 1, "s": s, "r": r, "m": m, "b": round(WI[m]["b"], 2) if m else None,
+                    "v": round(sum(WI[n]["v"] for n in ws), 3), "h": round((NOW - lo).total_seconds() / 3600, 1) if lo else None,
+                    "o": [[n, round(WI[n]["b"], 1) if n in WI else None, "停领" if n in PAUSED else "没领过水" if not WI[n]["got"] else "备用"]
+                          for n in names if n != m and (n in WI or n in PAUSED)]})
+    return out
+
+
 L = []
-L.append(f"【{NAME}】{NOW.astimezone(CST):%m-%d %H:%M} 北京｜钱包 {N}｜手续费 {mult:.0f}×" if mult else f"【{NAME}】{NOW.astimezone(CST):%m-%d %H:%M} 北京｜钱包 {N}")
+if PAUSED:
+    NAME_N = f"{N}（另有 {len(PAUSED)} 个停领）"
+else:
+    NAME_N = str(N)
+L.append(f"【{NAME}】{NOW.astimezone(CST):%m-%d %H:%M} 北京｜钱包 {NAME_N}｜手续费 {mult:.0f}×" if mult else f"【{NAME}】{NOW.astimezone(CST):%m-%d %H:%M} 北京｜钱包 {N}")
 L.append("")
 L.append(f"{v_inf[0]} 推理：{v_inf[1]}")
 L.append(f"{v_fau[0]} 领水：{v_fau[1]}")
@@ -480,6 +566,7 @@ DATA = {
     "lights": {"infer": {"level": LV[v_inf[0]], "text": v_inf[1]}, "faucet": {"level": LV[v_fau[0]], "text": v_fau[1]},
                "voucher": {"level": LV[v_vou[0]], "text": v_vou[1]}},
     "alerts": A[:3],
+    "ips": ip_rows(),
     "infer": {"ok1": S["ok1"], "ok24": S["ok24"], "okw1": len(ok_w1), "okw24": len(ok_w24), "a1": S["a1"], "a24": S["a24"],
               "c1": S["c1"], "c24": S["c24"], "spent1": round(S["spent1"], 3), "spent24": round(S["spent24"], 3),
               "waste1": round(S["waste1"], 3), "fails1": fail1.most_common(8),

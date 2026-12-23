@@ -31,6 +31,7 @@
     }
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   html { -webkit-text-size-adjust: 100%; }
   body { margin: 0; background: var(--page); color: var(--t1); font: 14px/1.55 var(--font); }
   button { font: inherit; color: inherit; }
@@ -120,8 +121,32 @@
   #tip .h { color: var(--t2); margin-bottom: 2px; }
   #tip .r { display: flex; align-items: center; gap: 7px; }
   #tip .r i { flex: none; width: 12px; height: 3px; border-radius: 2px; }
-  #tip .r b { font-weight: 650; font-variant-numeric: tabular-nums; }
+  #tip .r b { white-space: nowrap; font-weight: 650; font-variant-numeric: tabular-nums; }
   #tip .r span { color: var(--t2); }
+  /* IP 矩阵：一格一个 IP，按编号横着排 */
+  :root { --ip-ok: #15803d; --ip-bad: #cf2f31; --ip-wait: #f5b21a; }
+  .iphd { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; } .iphd h3 { font-size: 16px; } .iphd span { font-size: 12.5px; color: var(--t2); }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 14px; }
+  .chips button { display: inline-flex; align-items: center; gap: 7px; min-height: 34px; padding: 0 12px; border: 1px solid var(--ring); border-radius: 17px; background: none; cursor: pointer; font-size: 13px; }
+  .chips button[aria-pressed="true"] { background: var(--wash); border-color: var(--t2); font-weight: 600; }
+  .chips b { font-variant-numeric: tabular-nums; font-weight: 650; }
+  .chips .c { width: 16px; height: 16px; min-width: 0; padding: 0; font-size: 0; border-radius: 4px; pointer-events: none; }
+  .mx { display: grid; grid-template-columns: 30px repeat(var(--n), minmax(0, 1fr)); gap: 3px; }
+  .mx .ch, .mx .rh { font: 11px/1 var(--font); font-style: normal; color: var(--t2); font-variant-numeric: tabular-nums; }
+  .mx .ch { text-align: center; padding-bottom: 3px; } .mx .rh { align-self: center; text-align: right; padding-right: 4px; }
+  .c { position: relative; display: block; width: 100%; height: 30px; padding: 0; border: 0; border-radius: 5px; background: var(--ip-ok); color: #fff; font: 600 12px/30px var(--font); font-variant-numeric: tabular-nums; text-align: center; cursor: pointer; overflow: hidden; }
+  .c.bad { background: var(--ip-bad); } .c.wait { background: var(--ip-wait); color: #221900; }
+  .c.stop { background: none; box-shadow: inset 0 0 0 2px var(--ip-bad); color: var(--ip-bad); }
+  .c.run::after { content: ""; position: absolute; top: 3px; right: 3px; width: 7px; height: 7px; border-radius: 50%; background: #fff; }
+  .chips .c.run::after { top: 4.5px; right: 4.5px; }
+  .mx .c:hover { filter: brightness(1.12); } .mx .c:focus-visible { outline: 2px solid var(--t1); outline-offset: 1px; z-index: 1; }
+  .mx .c.on { outline: 2px solid var(--t1); outline-offset: 1px; z-index: 1; }
+  .mx.dim .c:not(.hit) { opacity: .16; }
+  .why { margin: 14px 0 0; padding: 0; list-style: none; font-size: 13px; color: var(--t2); } .why li { padding: 2px 0; } .why b { color: var(--t1); font-weight: 650; font-variant-numeric: tabular-nums; }
+  .iprow { display: grid; grid-template-columns: 74px minmax(0, 1fr); gap: 4px 12px; align-items: center; margin-top: 10px; }
+  .iprow .sg i { color: #fff; } .iprow .sg i.wait { color: #221900; }
+  .link { border: 0; background: none; padding: 6px 0; color: var(--m1); cursor: pointer; font-weight: 600; }
+  @media (max-width: 760px) { .mx { grid-template-columns: 27px repeat(var(--n), minmax(0, 1fr)); } .c { height: 27px; line-height: 27px; font-size: 11.5px; } }
   @media (min-width: 680px) { .grid > .w2, .grid > .w3 { grid-column: span 3; } }
   @media (min-width: 1000px) { .grid > .w2 { grid-column: span 2; } .grid > .w4 { grid-column: span 4; } }
   @media (max-width: 999px) { .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } .abg { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
@@ -129,7 +154,8 @@
     .wrap { padding-left: 12px; padding-right: 12px; }
     .grid, .tiles { gap: 10px; }
     .card { padding: 12px; }
-    .filters { flex-wrap: nowrap; justify-content: space-between; gap: 6px; }
+    .filters { flex-wrap: wrap; justify-content: space-between; gap: 6px; }
+    .filters .view { flex: 1 0 100%; } .filters .view button { flex: 1; }
     .seg button { padding: 0 9px; font-size: 13px; }
     .hero p.num { font-size: 48px; }
     .status summary { gap: 4px 14px; }
@@ -153,8 +179,8 @@
   'use strict';
   var $ = function (id) { return document.getElementById(id); };
   var root = $('root'), meta = $('meta'), btn = $('refresh'), filters = $('filters'), tip = $('tip');
-  var HOUR = 3600e3, DATA = null, SEL = 'all', RANGE = 24, plots = [];
-  try { SEL = localStorage.getItem('flop-sel') || 'all'; RANGE = Number(localStorage.getItem('flop-range')) === 48 ? 48 : 24; } catch (_) {}
+  var HOUR = 3600e3, DATA = null, SEL = 'all', RANGE = 24, VIEW = 'sum', IPF = 'all', plots = [];
+  try { SEL = localStorage.getItem('flop-sel') || 'all'; RANGE = Number(localStorage.getItem('flop-range')) === 48 ? 48 : 24; VIEW = localStorage.getItem('flop-view') === 'ip' ? 'ip' : 'sum'; } catch (_) {}
   var LVL = { green: '正常', yellow: '注意', red: '异常' };
   var PALETTE = ['var(--m1)', 'var(--m2)', 'var(--m3)'];   // 每台电脑一种颜色，按名字排序分配；电脑更多就在这里和上面的 --m 变量里加
   var DEMO = location.protocol === 'file:' || /[?&]demo\b/.test(location.search);
@@ -319,6 +345,44 @@
     return '<svg viewBox="0 0 120 30" preserveAspectRatio="none" aria-hidden="true">' + v.map(function (x, i) { var h = Math.max(1, x / mx * 28), w = 120 / n; return '<rect x="' + (i * w + w * .12).toFixed(2) + '" y="' + (30 - h).toFixed(2) + '" width="' + (w * .76).toFixed(2) + '" height="' + h.toFixed(2) + '" rx="1" fill="' + (i === n - 1 ? color : 'var(--mute)') + '"' + (i === n - 1 ? '' : ' opacity=".55"') + '/>'; }).join('') + '</svg>';
   }
 
+  // ---------- 每个 IP 的情况
+  var IPS = [['run', '正在推理'], ['ok', '正常'], ['wait', '等续领'], ['bad', '有问题'], ['stop', '停了']];
+  function ipCount(rows) { var c = {}; IPS.forEach(function (s) { c[s[0]] = 0; }); rows.forEach(function (r) { c[r.s] = (c[r.s] || 0) + 1; }); return c; }
+  function ipCols() { return innerWidth <= 760 ? 10 : 20; }
+  function p3(n) { return String(n).padStart(3, '0'); }
+  function ipLab(r) { return r.s === 'stop' ? '停' : r.b == null ? '–' : r.b >= 9.95 ? String(Math.round(r.b)) : fd(r.b, 1); }
+  function ipName(k) { return IPS.filter(function (s) { return s[0] === k; })[0][1]; }
+  function ipOf(el) { var k = el.dataset.ip.split('|'), m = DATA.machines.filter(function (x) { return x.name === k[0]; })[0]; return m && m.data.ips[Number(k[1])]; }
+  function buildIps(ms) {
+    return ms.map(function (m) {
+      var R = m.data.ips, N = ipCols(), h = '';
+      if (!R || !R.length) return card('', esc(m.name), '', '<div class="none">这台电脑没有按 IP 的数据。先建 agent100/ip-plan-config.json（见 README），再等约 10 分钟</div>');
+      var c = ipCount(R), w = {};
+      h += '<div class="iphd"><h3>' + esc(m.name) + ' · ' + R.length + ' 个 IP</h3><span>' + (m.stale ? '数据没更新，' : '') + m.age_min + ' 分钟前统计</span></div>';
+      h += '<div class="chips" role="group" aria-label="只看某一种">' + [['all', '全部']].concat(IPS).filter(function (s) { return s[0] === 'all' || c[s[0]] || s[0] === 'bad' || s[0] === 'stop'; }).map(function (s) {
+        return '<button type="button" data-f="' + s[0] + '" aria-pressed="' + (IPF === s[0]) + '">' + (s[0] === 'all' ? '' : '<i class="c ' + s[0] + '"></i>') + s[1] + ' <b>' + (s[0] === 'all' ? R.length : c[s[0]]) + '</b></button>'; }).join('') + '</div>';
+      h += '<div class="mx' + (IPF === 'all' ? '' : ' dim') + '" style="--n:' + N + '" role="group" aria-label="' + esc(m.name) + ' 每个 IP 的状态"><i class="ch"></i>';
+      for (var i = 1; i <= N; i++) h += '<i class="ch">' + i + '</i>';
+      R.forEach(function (r, i) {
+        if (i % N === 0) h += '<i class="rh">' + p3(r.n) + '</i>';
+        if (r.s === 'bad') { var k = String(r.r).replace(/，[wb]\d[-\d]* 在排队领/, ''); w[k] = (w[k] || 0) + 1; }
+        h += '<button type="button" class="c ' + r.s + (IPF === r.s ? ' hit' : '') + '" data-ip="' + esc(m.name) + '|' + i + '" tabindex="' + (i ? -1 : 0) + '" aria-label="IP ' + p3(r.n) + '，' + ipName(r.s) + '，' + (r.m ? '主地址 ' + esc(r.m) + ' 余额 ' + fd(r.b, 2) : '没有主地址') + '">' + ipLab(r) + '</button>';
+      });
+      h += '</div><p class="note">一格是一个 IP，数字是主地址的 FLOP 余额；行号加列号就是 IP 的编号（和 w001、w002 一一对应）。点一格看详情。</p>';
+      var ks = Object.keys(w).sort(function (a, b) { return w[b] - w[a]; });
+      if (ks.length) h += '<ul class="why">' + ks.map(function (k) { return '<li><b>' + w[k] + '</b> 个：' + esc(k) + '</li>'; }).join('') + '</ul>';
+      return '<section class="card">' + h + '</section>';
+    }).join('');
+  }
+  function ipSummary(ms) {
+    var q = ms.filter(function (m) { return m.data.ips && m.data.ips.length; }); if (!q.length) return '';
+    var col = { run: 'var(--ip-ok)', ok: 'var(--ip-ok)', wait: 'var(--ip-wait)', bad: 'var(--ip-bad)', stop: 'var(--ip-bad)' };
+    return '<section class="card"><div class="iphd"><h3>每个 IP 的情况</h3><button type="button" class="link" data-v="ip">看矩阵 ›</button></div>' + q.map(function (m) {
+      var c = ipCount(m.data.ips), T = m.data.ips.length, g = [['ok', '没问题', c.run + c.ok], ['wait', '等续领', c.wait], ['bad', '有问题', c.bad + c.stop]];
+      return '<div class="iprow"><b>' + esc(m.name) + '</b><div class="sg">' + g.map(function (x) { return x[2] ? '<i tabindex="0" class="' + x[0] + (x[2] / T < .05 ? ' nolab' : '') + '" style="flex:' + x[2] + ' 1 0;background:' + col[x[0]] + '" data-h="' + esc(m.name) + '" data-t="' + esc(JSON.stringify([{ c: col[x[0]], v: n0(x[2]) + ' 个 IP', n: x[1] }])) + '">' + (x[2] / T < .05 ? '' : n0(x[2]) + (x[2] / T < .14 ? '' : ' ' + x[1])) + '</i>' : ''; }).join('') + '</div></div>';
+    }).join('') + '</section>';
+  }
+
   // ---------- 整页
   function build() {
     var ms = machines(), slots = slotsOf(), h = ''; pend = [];
@@ -339,6 +403,8 @@
         [['infer', '推理'], ['faucet', '领水'], ['voucher', '凭证']].map(function (p) { return '<li><b>' + p[1] + '</b>' + esc((L[p[0]] || {}).text) + '</li>'; }).join('') +
         (m.data.alerts || []).map(function (a) { return '<li><b>提醒</b>' + esc(a) + '</li>'; }).join('') + '</ul></details>';
     }).join('') + '</div></section>';
+
+    h += ipSummary(ms);
 
     // 大数字 + 四块
     var chain24 = RANGE === 24 && D.every(function (d) { return d.voucher.d24 != null; }), hero = chain24 ? s1(function (d) { return d.voucher.d24; }) : sum(A.v);
@@ -421,15 +487,18 @@
   function drawFilters() {
     var names = DATA.machines.map(function (m) { return m.name; });
     var seg = function (label, items, cur, k) { return '<div class="seg" role="group" aria-label="' + label + '">' + items.map(function (x) { return '<button type="button" data-' + k + '="' + esc(x[0]) + '" aria-pressed="' + (String(x[0]) === String(cur)) + '">' + esc(x[1]) + '</button>'; }).join('') + '</div>'; };
-    filters.innerHTML = (names.length > 1 ? seg('电脑', [['all', '全部合计']].concat(names.map(function (n) { return [n, n]; })), SEL, 's') : '') + seg('时间范围', [[24, '24 小时'], [48, '48 小时']], RANGE, 'r');
+    filters.innerHTML = '<div class="seg view" role="group" aria-label="页面"><button type="button" data-v="sum" aria-pressed="' + (VIEW === 'sum') + '">总览</button><button type="button" data-v="ip" aria-pressed="' + (VIEW === 'ip') + '">每个 IP</button></div>' + (names.length > 1 ? seg('电脑', [['all', '全部合计']].concat(names.map(function (n) { return [n, n]; })), SEL, 's') : '') + seg('时间范围', [[24, '24 小时'], [48, '48 小时']], RANGE, 'r').replace('<div class="seg"', '<div class="seg"' + (VIEW === 'ip' ? ' hidden' : ''));
     filters.hidden = false;
   }
   filters.addEventListener('click', function (e) {
     var b = e.target.closest('button'); if (!b) return;
+    if (b.dataset.v) return go(b.dataset.v);
     if (b.dataset.s) SEL = b.dataset.s; if (b.dataset.r) RANGE = Number(b.dataset.r);
     try { localStorage.setItem('flop-sel', SEL); localStorage.setItem('flop-range', String(RANGE)); } catch (_) {}
     render();
   });
+
+  function go(v) { VIEW = v; IPF = 'all'; try { localStorage.setItem('flop-view', v); } catch (_) {} render(); scrollTo(0, 0); }
 
   function render() {
     hideTip();
@@ -438,7 +507,8 @@
     if (SEL !== 'all' && !DATA.machines.some(function (m) { return m.name === SEL; })) SEL = 'all';
     var open = {}; root.querySelectorAll('details[data-k]').forEach(function (d) { open[d.dataset.k] = d.open; });
     drawFilters();
-    var y = scrollY, h = build();
+    var y = scrollY, h; pend = [];
+    if (VIEW === 'ip') h = buildIps(machines()); else h = build();
     root.innerHTML = (DATA.local_error ? '<div class="msg">本机统计出错：' + esc(DATA.local_error) + '</div>' : '') + h;
     root.querySelectorAll('details[data-k]').forEach(function (d) { if (open[d.dataset.k]) d.open = true; });
     plots = Array.prototype.slice.call(root.querySelectorAll('.plot'));
@@ -446,16 +516,39 @@
     scrollTo(0, y);
   }
 
+  // IP 格子：悬停、点按、键盘方向键
+  var pin = null;
+  function ipTip(el, x, y) {
+    var r = ipOf(el); if (!r) return; var b = el.getBoundingClientRect(), col = r.s === 'bad' || r.s === 'stop' ? 'var(--ip-bad)' : r.s === 'wait' ? 'var(--ip-wait)' : 'var(--ip-ok)';
+    var rows = [{ color: col, value: ipName(r.s), name: r.s === 'run' ? String(r.r).replace(/^正在推理/, '') : r.r }];
+    rows.push(r.m ? { value: fd(r.b, 2) + ' FLOP', name: '主地址 ' + r.m } : { value: '没有主地址', name: '' });
+    rows.push({ value: fd(r.v, 3), name: '24 小时凭证' + (r.h == null ? '' : '，上次成功 ' + (r.h < 1 ? '1 小时内' : n0(r.h) + ' 小时前')) });
+    (r.o || []).forEach(function (o) { rows.push({ value: o[0], name: o[2] + (o[1] == null || o[2] === '没领过水' ? '' : '，' + fd(o[1], 1) + ' FLOP') }); });
+    showTip(x == null ? b.left + b.width / 2 : x, y == null ? b.top : y, 'IP ' + p3(r.n), rows);
+  }
+  function ipPin(el) { if (pin) pin.classList.remove('on'); pin = el; if (el) el.classList.add('on'); }
+  root.addEventListener('click', function (e) {
+    var f = e.target.closest('[data-f]'), v = e.target.closest('[data-v]'), c = e.target.closest('.mx [data-ip]');
+    if (v) return go(v.dataset.v);
+    if (f) { IPF = f.dataset.f === IPF ? 'all' : f.dataset.f; return render(); }
+    if (c) { ipPin(c); ipTip(c, e.clientX || null, e.clientY || null); }
+  });
+  root.addEventListener('keydown', function (e) {
+    var c = e.target.closest && e.target.closest('.mx [data-ip]'), d = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -ipCols(), ArrowDown: ipCols() }[e.key]; if (!c || !d) return;
+    var all = Array.prototype.slice.call(c.parentNode.querySelectorAll('[data-ip]')), t = all[all.indexOf(c) + d]; if (!t) return;
+    e.preventDefault(); c.tabIndex = -1; t.tabIndex = 0; t.focus(); ipTip(t);
+  });
+
   // 横条、分段条的提示（事件委托）
   function rowTip(el, x, y) { var b = el.getBoundingClientRect(); showTip(x == null ? b.left + b.width / 2 : x, y == null ? b.top : y, el.dataset.h, JSON.parse(el.dataset.t).map(function (r) { return { color: r.c, value: r.v, name: r.n }; })); }
-  root.addEventListener('pointermove', function (e) { var r = e.target.closest('[data-t]'); if (r) rowTip(r, e.clientX, e.clientY); else if (!e.target.closest('.plot')) hideTip(); });
-  root.addEventListener('pointerdown', function (e) { var r = e.target.closest('[data-t]'); if (r) rowTip(r, e.clientX, e.clientY); else if (!e.target.closest('.plot')) { hideTip(); plots.forEach(function (p) { if (p._off) p._off(); }); } });
+  root.addEventListener('pointermove', function (e) { var r = e.target.closest('[data-t]'), q = e.target.closest('.mx [data-ip]'); if (q) { if (e.pointerType === 'mouse') ipTip(q, e.clientX, e.clientY); } else if (r) rowTip(r, e.clientX, e.clientY); else if (!e.target.closest('.plot')) hideTip(); });
+  root.addEventListener('pointerdown', function (e) { var r = e.target.closest('[data-t]'); if (e.target.closest('.mx [data-ip]')) return; ipPin(null); if (r) rowTip(r, e.clientX, e.clientY); else if (!e.target.closest('.plot')) { hideTip(); plots.forEach(function (p) { if (p._off) p._off(); }); } });
   root.addEventListener('pointerleave', function (e) { if (e.pointerType === 'mouse') hideTip(); });
-  root.addEventListener('focusin', function (e) { var r = e.target.closest('[data-t]'); if (r && r.matches(':focus-visible')) rowTip(r); });
+  root.addEventListener('focusin', function (e) { var r = e.target.closest('[data-t]'); if (r && r.matches(':focus-visible')) rowTip(r); var q = e.target.closest('.mx [data-ip]'); if (q && q.matches(':focus-visible')) ipTip(q); });
   root.addEventListener('focusout', hideTip);
   addEventListener('scroll', hideTip, { passive: true });
   var rw = innerWidth, rt = 0;
-  addEventListener('resize', function () { if (innerWidth === rw) return; rw = innerWidth; clearTimeout(rt); rt = setTimeout(function () { plots.forEach(draw); }, 120); });
+  addEventListener('resize', function () { if (innerWidth === rw) return; rw = innerWidth; clearTimeout(rt); rt = setTimeout(function () { if (VIEW === 'ip' && DATA) render(); else plots.forEach(draw); }, 120); });
 
   function getData() {
     if (!DEMO) return fetch('/api/data', { cache: 'no-store' }).then(function (r) { return r.json(); });

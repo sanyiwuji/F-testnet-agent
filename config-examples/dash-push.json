@@ -1,0 +1,6 @@
+{
+  "url": "http://数据服务地址:8787/api/push",
+  "token_file": "push_token.txt",
+  "name": "PC-B",
+  "every_s": 600
+}

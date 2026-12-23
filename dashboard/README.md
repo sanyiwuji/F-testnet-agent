@@ -34,6 +34,8 @@ JSON 里只有汇总数字，没有钱包地址、密钥和代理。
 python3 flop_hourly_report.py agent100 --name PC-B --push http://数据服务地址/api/push --token-file push_token.txt
 ```
 
+也可以让脚本自己定时推：把 `config-examples/dash-push.json` 复制到 `agent100/dash-push.json`，改好网址和名字。`token_file` 是相对脚本所在文件夹的文件名。没有这个文件就不推。
+
 - `push_token.txt` 是推送密钥，自己生成一串 32 位以上的随机字符，两边放同样的内容。数据服务这边没有这个文件，就不接收推送。
 - `--name` 只能用英文、数字、`-` 和 `_`，每台电脑不能重名。
 - 推送是明文 HTTP，只在可信的内网里用，或者自己加 HTTPS。
@@ -66,10 +68,27 @@ python3 flop_hourly_report.py agent100 --name PC-B --push http://数据服务地
 | `balance` | 所有钱包余额合计 |
 | `series` | 最近 48 个整点小时的明细，`t0` 是第一格的时间，最后一格是还没过完的这一小时 |
 | `vhist` | 24 小时内单笔凭证的分布，`edges` 是分档界线 |
+| `ips` | 每个代理 IP 一行，见下面。没开 IP 分工时是空的 |
 | `ab` | 连接保活的对比试验，两组 `h2` 和 `base` 都有数据时网页才显示 |
 | `text` | 文字版汇报 |
 
 `series` 每小时一个数：`ok` 成功、`ch` 开了通道、`spent` 花费、`waste` 失败花掉的、`v` 凭证、`claims` 领水成功、`amt` 领到的 FLOP、`asks` 领水请求。
+
+## “每个 IP”那一页
+
+一格是一个代理 IP，绿色没问题，黄色在等续领，红色有问题。点一格看主地址、余额、最近一次出凭证的时间和原因。
+
+要先把 `config-examples/ip-plan-config.json` 复制到 `agent100/` 才有数据（作用见根目录的 README）。`ips` 里每行的字段：
+
+| 字段 | 内容 |
+|---|---|
+| `n` | 编号，取这个 IP 上第一个钱包的数字。**不含代理地址** |
+| `s` | `run` 正在推理、`ok` 正常、`wait` 等续领、`bad` 有问题、`stop` 超过 4 小时没跑过一轮 |
+| `r` | 一句话原因 |
+| `m`、`b` | 主地址的钱包名和余额。没有一个地址领到过水时是空的 |
+| `v` | 这个 IP 最近 24 小时的凭证 |
+| `h` | 距离上次推理成功几小时 |
+| `o` | 同一个 IP 上的其他钱包：名字、余额、状态 |
 
 ## 数字怎么算
 

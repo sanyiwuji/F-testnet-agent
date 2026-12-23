@@ -18,6 +18,7 @@
 - 要建几个钱包？请用户自己确认官方规则允许这样做。
 - 有没有 HTTP 代理？一个钱包一个，不支持 SOCKS。没有代理就跑不起来。
 - 是否同意给官方 CLI 打手续费补丁（第 3 步说明了为什么）？
+- 是否同意 CLI 自动升级（第 2 步说明了怎么做）？
 
 ## 第 1 步：检查环境
 
@@ -54,6 +55,14 @@ flop --version
 
 应该看到一个版本号，0.13.0 或更新。环境变量只在当前终端有效，每次新开终端都要重新设。
 
+**以后 CLI 会自动升级。** 脚本每 20 分钟查一次官方有没有新版，装到 `runtime/cli-versions/`，检查通过才切换，旧版留着，出问题自动换回。所以装好以后不要再手动 `npm i -g`。用户不同意自动升级，就在启动前设 `FLOP_CLI_UPDATE_EVERY_S=0`。
+
+```bash
+python3 cli-upgrade/cli_autoupdate.py --check      # 只看，不改
+python3 cli-upgrade/cli_autoupdate.py              # 现在就查，需要就升级
+python3 cli-upgrade/cli_autoupdate.py --rollback   # 换回上一个版本
+```
+
 ## 第 3 步：手续费补丁
 
 官方 CLI 在链上手续费超过 50 倍时会拒绝开通道。2026 年 12 月 22 日链上是 100 倍，不打补丁就完全推理不了。这个补丁把上限改成 110 倍，并自动备份原文件。代价是每次推理要多付手续费（100 倍时约 1.2 个测试网 FLOP）。用户同意后再执行：
@@ -68,7 +77,7 @@ python3 patch-cli-fee-ceiling.py --cli-dir runtime/npm-global/lib/node_modules/@
 python patch-cli-fee-ceiling.py --cli-dir runtime\npm-global\node_modules\@flop-labs\cli
 ```
 
-应该看到三行 `50 → 110`。CLI 每次重装或升级后都要重新打一次。想还原，在命令后面加 `--restore`。
+应该看到三行 `50 → 110`。自动升级会给新版也打上；自己手动重装 CLI 的话要重新打一次。想还原，在命令后面加 `--restore`。
 
 ## 第 4 步：建钱包、配代理
 
@@ -146,6 +155,26 @@ Stop-Process -Id (Get-Content .\loop_runner.pid)         # Windows
 | 总日志 | `run-all-100.log` |
 | 某个钱包的日志 | `agent100/wallets/w001/run.log` |
 
+## 可选功能（用户要才开，先跑稳再说）
+
+可选功能默认全关，要开就在 `agent100` 里放配置文件，`config-examples/` 有现成的例子。改完不用重启，下一次推理就生效；删掉文件就恢复原样。
+
+**`agent100/mt-overrides.json`：推理的设置**（只留要用的几行）
+
+| 键 | 作用 |
+|---|---|
+| `h2_share`、`h2_ping_s` | 连接保活。代理会掐断空闲连接时打开，`1.0` 和 `15` 是全部推理每 15 秒保活一次 |
+| `tip`、`tip_share` | 开通道时多付一点小费（FLOP），链上拥堵时能更快打包。每次最多 0.2 |
+| `fast_share`、`fast_until`、`fast_escrow` | 让一部分推理（`0.5` 是一半）优先找高速矿工，单次押金最多放宽到 `fast_escrow`，不超过余额的三分之一。到 `fast_until` 自动停，日期自己改 |
+| `long_share`、`long_until` | 让一部分推理优先走长通道：单条时间更长，占名额更久。到 `long_until` 自动停 |
+| `first_chars` | 第一轮发多长的文本（字符）。网络慢的电脑调小一点，第一轮更不容易超时 |
+
+**`agent100/ip-plan-config.json`：几个钱包共用一个代理 IP 时的分工**
+
+每个 IP 固定一个余额最多的钱包当主力，主力正常时，同 IP 上还没领到过水的钱包先停下，不再抢这个 IP 的领水机会。不会换 IP，也不会转钱。`hungry` 让 24 小时没出过凭证的 IP 优先排队；`small_stop` 让余额低于这个数的钱包花够续领就停，`0` 是关。监控网页的“每个 IP”那一页也要靠它。
+
+文件必须是合法的 JSON，写错了等于没写。可以先看 README 里的实测情况，再让用户决定。
+
 ## 常见情况
 
 | 看到什么 | 说明和做法 |
@@ -154,10 +183,11 @@ Stop-Process -Id (Get-Content .\loop_runner.pid)         # Windows
 | 没有可用报价、矿工容量满、报价 nonce 被用掉 | 矿工忙，会自动换一个 |
 | 第一轮失败·已快退 | 矿工没回应，这笔托管到期后自动退回 |
 | 余额不够 | 手续费 100 倍时一次推理大约要 2.5 FLOP，等下次领水 |
-| 手续费超过官方 CLI 的上限 | 补丁没打上，或升级 CLI 后没重打，回到第 3 步 |
-| CLI 太旧、`Unsupported runtime` | 链升级了，重做第 2、3 步 |
+| 手续费超过官方 CLI 的上限 | 补丁没打上，回到第 3 步 |
+| CLI 太旧、`Unsupported runtime` | 链升级了。运行 `python3 cli-upgrade/cli_autoupdate.py --check` 看官方有没有出支持的版本：有就去掉 `--check` 再跑一次，没有就等，脚本每 10 分钟会自己再查 |
 | 没有代理清单、没有代理 | 回到第 4 步检查 `agent100/proxies.txt` |
-| 推理总在 50 秒左右断开 | 代理会掐断空闲连接。新建 `agent100/mt-overrides.json`，内容 `{"h2_ping_s": 15}`，下一次推理生效；删掉文件就恢复 |
+| 推理总在 50 秒左右断开 | 代理会掐断空闲连接。在 `agent100/mt-overrides.json` 里写 `{"h2_share": 1.0, "h2_ping_s": 15}`，下一次推理生效；删掉就恢复 |
+| 显示“停领” | 开了 IP 分工，这个钱包在给同 IP 的主力让位，正常 |
 
 ## 做完后告诉用户
 

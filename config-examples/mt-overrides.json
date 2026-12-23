@@ -1,0 +1,9 @@
+{
+  "h2_share": 1.0,
+  "h2_ping_s": 15,
+  "tip": 0.03,
+  "tip_share": 1.0,
+  "fast_share": 0.5,
+  "fast_until": "2027-01-31T00:00:00+08:00",
+  "fast_escrow": 15
+}

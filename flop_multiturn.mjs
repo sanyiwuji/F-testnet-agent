@@ -467,6 +467,47 @@ async function patchWsClass(cliPath, stats, save) {
   } catch { return false; }
 }
 
+/** 12-23：给 SDK 提交的交易（开通道）加小费，并记下从提交到确认用了多少秒。cfg.tip_flop = 0 时只计时、不加。
+ *  小费是链上的标准字段，签名照旧由官方程序完成；找不到要挂的函数就什么都不改。 */
+async function patchTip(sdkRoot, cfg, stats, save) {
+  const { FlopChainSubmitter } = await import(pathToFileURL(path.join(sdkRoot, "dist", "compute-channel", "flop-submitter.js")).href);
+  const P = FlopChainSubmitter?.prototype;
+  if (typeof P?.submitTransaction !== "function") { stats.tip = "no-hook"; return; }
+  const tip = Number(cfg.tip_flop) || 0, raw = tip > 0 && tip <= 0.2 ? BigInt(Math.round(tip * 1e6)) * 10n ** 12n : 0n;
+  stats.tip = raw > 0n ? tip : 0;
+  const orig = P.submitTransaction;
+  P.submitTransaction = async function (tx) {
+    if (raw > 0n && typeof tx?.signAndSend === "function") {
+      const send = tx.signAndSend.bind(tx);
+      tx.signAndSend = (who, opt, cb) => (typeof opt === "function" ? send(who, { tip: raw }, opt) : send(who, { ...opt, tip: raw }, cb));
+    }
+    const t0 = Date.now(), first = stats.open_s === undefined;
+    try { const r = await orig.call(this, tx); if (first) stats.open_tx_ok = true; return r; }
+    catch (e) { if (first) stats.open_tx_ok = false; throw e; }
+    finally { if (first) { stats.open_s = Math.round((Date.now() - t0) / 1000); save(); } }
+  };
+}
+
+/** 12-23：同一个矿工挂着好几份报价时，官方程序总是用列表里的第一份（最新的），大家都抢它，抢输了白付约 1.2 FLOP 手续费。
+ *  这里把列表换个顺序：先用别的、离过期还早的，随机挑；只有一份时不变。只改顺序，不改内容，签名照样由官方程序核对。 */
+function spreadOffers(orig, stats) {
+  return async (input, init) => {
+    const res = await orig(input, init);
+    try {
+      const u = new URL(typeof input === "string" ? input : input?.url ?? String(input));
+      if (!u.pathname.endsWith("/api/session-offers") || !u.searchParams.get("miner") || !res.ok) return res;
+      const text = await res.clone().text(), body = JSON.parse(text), rows = body?.data;
+      if (!Array.isArray(rows)) return res;
+      stats.offers_n = rows.length;
+      if (rows.length < 2) return res;
+      const exp = r => Number(r?.offer?.expiry) || 0, top = Math.max(...rows.map(exp));
+      const [first, ...rest] = rows, good = rest.filter(r => exp(r) >= top - 420), late = rest.filter(r => exp(r) < top - 420);
+      for (let i = good.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [good[i], good[j]] = [good[j], good[i]]; }
+      return new Response(JSON.stringify({ ...body, data: [...good, first, ...late] }), { status: res.status, headers: { "content-type": "application/json" } });
+    } catch { return res; }
+  };
+}
+
 async function main() {
   const [cliPath, cfgPath, ...cliArgs] = process.argv.slice(2);
   const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
@@ -475,6 +516,7 @@ async function main() {
   const save = () => { try { fs.writeFileSync(cfg.stats, JSON.stringify(stats)); } catch { /* 统计写不进去不影响推理 */ } };
   save();
   stats.ws_patched = await patchWsClass(cliPath, stats, save);
+  try { globalThis.fetch = spreadOffers(globalThis.fetch, stats); } catch { /* 换不了顺序就照旧 */ }
   if (Number(cfg.h2_ping_s) > 0 && proxyFromEnv()) {         // 只在要求时启用；出任何问题都退回 Node 自带的 fetch
     try { const orig = globalThis.fetch; globalThis.fetch = makeH2Fetch(orig, cfg, stats, save); }
     catch (e) { stats.h2 = { off: errText(e) }; }
@@ -483,6 +525,7 @@ async function main() {
   const sdkRoot = path.resolve(path.dirname(req.resolve("@flop-labs/sdk")), "..", "..");
   const { ChannelSession } = await import(pathToFileURL(path.join(sdkRoot, "dist", "compute-channel", "session.js")).href);
   install(ChannelSession, cfg, stats, save);
+  try { await patchTip(sdkRoot, cfg, stats, save); } catch (e) { stats.tip = "err: " + errText(e).slice(0, 80); }
   const args = cliArgs.map(a => (a === "@@MT@@" ? cfg.first : a));
   process.argv = [process.argv[0], path.resolve(cliPath), ...args];
   await import(pathToFileURL(path.resolve(cliPath)).href);

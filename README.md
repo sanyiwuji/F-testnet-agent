@@ -54,16 +54,39 @@ python3 flop_agent.py run --wallet w001
 LOOP_JOBS=20 ./start.sh
 ```
 
-停止：`kill $(cat loop_runner.pid)`。Windows 的命令、每一步应该看到什么、出错怎么办，都在 [AGENTS.md](AGENTS.md)。
+停止：`kill $(cat loop_runner.pid)`。运行后可以用配置文件打开更多功能，见下面的“可选功能”。Windows 的命令、每一步应该看到什么、出错怎么办，都在 [AGENTS.md](AGENTS.md)。
 
 ## 使用前请知道
 
 - **备份钱包**：钱包和密码都在 `agent100/wallets`，只存在你自己的电脑上，丢了找不回来。不要把 `agent100` 发给别人或传到网上。
 - **手续费补丁**：官方 CLI 在链上手续费超过 50 倍时会拒绝推理，补丁把上限改成 110 倍，会自动备份原文件，也能还原。手续费低于 50 倍时不需要打。
+- **CLI 会自动升级**：脚本每 20 分钟看一次官方有没有新版。新版支持当前的链、检查全部通过才会换，不对就自动换回旧版。只从 npm 装官方的包。你打过手续费补丁，新版也会打上；没打过就不打。不想要就在启动前设 `FLOP_CLI_UPDATE_EVERY_S=0`。
 - **会花掉测试网 FLOP**：默认领到水就推理。只想领水，启动前设 `FLOP_INFER_PER_DAY=0`。
 - **会访问第三方网站**：除了 FLOP 官方的服务，还会读几个社区维护的矿工列表、报价镜像和备用 RPC，地址都写在 `flop_agent.py` 开头附近。
 - **多钱包规则**：能不能用多个钱包参加，请以 FLOP 官方规则为准，后果自负。
 - 测试网经常升级，脚本可能突然不能用。
+
+## 可选功能
+
+可选功能默认全关，要开就在 `agent100` 里放配置文件，`config-examples/` 有现成的例子。改完不用重启，下一次推理就生效；删掉文件就恢复原样。
+
+**`agent100/mt-overrides.json`：推理的设置**（只留要用的几行）
+
+| 键 | 作用 |
+|---|---|
+| `h2_share`、`h2_ping_s` | 连接保活。代理会掐断空闲连接时打开，`1.0` 和 `15` 是全部推理每 15 秒保活一次 |
+| `tip`、`tip_share` | 开通道时多付一点小费（FLOP），链上拥堵时能更快打包。每次最多 0.2 |
+| `fast_share`、`fast_until`、`fast_escrow` | 让一部分推理（`0.5` 是一半）优先找高速矿工，单次押金最多放宽到 `fast_escrow`，不超过余额的三分之一。到 `fast_until` 自动停，日期自己改 |
+| `long_share`、`long_until` | 让一部分推理优先走长通道：单条时间更长，占名额更久。到 `long_until` 自动停 |
+| `first_chars` | 第一轮发多长的文本（字符）。网络慢的电脑调小一点，第一轮更不容易超时 |
+
+**`agent100/ip-plan-config.json`：几个钱包共用一个代理 IP 时的分工**
+
+每个 IP 固定一个余额最多的钱包当主力，主力正常时，同 IP 上还没领到过水的钱包先停下，不再抢这个 IP 的领水机会。不会换 IP，也不会转钱。`hungry` 让 24 小时没出过凭证的 IP 优先排队；`small_stop` 让余额低于这个数的钱包花够续领就停，`0` 是关。监控网页的“每个 IP”那一页也要靠它。
+
+目前的实测都是小样本，仅供参考：
+- 高速矿工：一台电脑测了 2 小时，每个推理名额每小时的凭证约是平时的 3 倍，但押金更高，余额少的钱包用不上。
+- 小费：手续费 100 倍、区块全满时，带 0.03 小费的通道中位 13 秒左右开好，不带的 53 秒。对最后拿到多少凭证有没有帮助，还在观察。
 
 ## 文件说明
 
@@ -76,6 +99,8 @@ LOOP_JOBS=20 ./start.sh
 | `flop_hourly_report.py` | 汇报运行情况，只读 |
 | `dashboard/` | 监控网页模板和数据服务，字段和算法见 [dashboard/README.md](dashboard/README.md) |
 | `patch-cli-fee-ceiling.py` | 手续费补丁 |
+| `cli-upgrade/` | CLI 自动升级 |
+| `config-examples/` | 可选功能的配置示例 |
 | `start.sh` / `start.ps1` | 启动（macOS、Linux / Windows） |
 | `_launch_detached.py`、`keep_awake.py` | Windows 启动时用 |
 | `proxies.example.txt` | 代理清单的写法示例 |
