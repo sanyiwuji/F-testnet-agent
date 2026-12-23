@@ -10,7 +10,7 @@
 
 ```
 请阅读这个仓库的 AGENTS.md，然后按里面的步骤在我的电脑上部署并运行：
-https://github.com/sanyiwuji/flop-testnet-agent
+https://github.com/sanyiwuji/F-testnet-agent
 
 要求：
 - 先把仓库下载到一个固定的文件夹。
@@ -30,8 +30,8 @@ https://github.com/sanyiwuji/flop-testnet-agent
 ## 自己动手（macOS / Linux）
 
 ```bash
-git clone https://github.com/sanyiwuji/flop-testnet-agent.git
-cd flop-testnet-agent
+git clone https://github.com/sanyiwuji/F-testnet-agent.git
+cd F-testnet-agent
 
 # 1. 装官方 CLI，设好环境
 npm i -g --prefix ./runtime/npm-global @flop-labs/cli@latest
