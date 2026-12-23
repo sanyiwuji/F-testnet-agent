@@ -4337,6 +4337,11 @@ def count_today(settlements):
     return n
 
 
+def held_no_more(state, claims, settlements):
+    """之前记着“余额小、已经花够，先攒着”，现在又欠续领花费了（= 新领到了水）：不用再等。"""
+    return bool(state and "先攒着" in str(state.get("infer_retry_why") or "") and spend_gap(claims, settlements) > 0)
+
+
 def wait_for_slot(state, rep):
     """上一轮推理没成功时会记下“多久之后再试”；没到时间返回 False。其它时候有钱就推理，不等。"""
     ra = parse_time(state.get("infer_retry_after"))
@@ -4692,6 +4697,9 @@ def _inference_flow(addr, state, settlements, rep):
         rep.add("推理：第一次领水后的花费已经够了，剩下的不够再开一笔（或这次领水后已试满），等冷却结束第二次领水")
         return False
 
+    if held_no_more(_claims0 and state, _claims0, settlements):
+        state.pop("infer_retry_after", None)
+        state.pop("infer_retry_why", None)
     if not wait_for_slot(state, rep):
         return False
     _win, _owe = refill_window(_claims0), spend_gap(_claims0, settlements) > 0
@@ -7681,6 +7689,9 @@ def cmd_run(args):
     _merged = light_merge(claims)
     for _n in _merged:
         print(_n)
+    if any("领到" in x for x in _merged):      # 钱到了：之前因为余额小、付不起手续费之类记下的“过一阵再推理”作废
+        state.pop("infer_retry_after", None)
+        state.pop("infer_retry_why", None)
     settlements = load_json_or_die(SETTLEMENTS, [])
     try:
         refresh_ip_plan()
@@ -7695,7 +7706,7 @@ def cmd_run(args):
             until = idle_until(state, claims, settlements)
         except Exception:  # noqa: BLE001  判断出错就照常跑一轮
             until = None
-        _ra = parse_time(state.get("infer_retry_after"))
+        _ra = None if held_no_more(state, claims, settlements) else parse_time(state.get("infer_retry_after"))
         if until and (any("领到" in x for x in _merged) or (refill_window(claims) is True and spend_gap(claims, settlements) > 0 and (not _ra or _ra <= now()))):
             until = None                     # 刚领到水、或还在续领窗口里欠着花费：不睡，马上去推理
         if until:
