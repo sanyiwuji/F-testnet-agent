@@ -603,23 +603,210 @@ async function patchWsClass(cliPath, stats, save) {
   } catch { return false; }
 }
 
+/** 12-24 自动跟价：区块满的时候，开通道的交易排不进去就一直卡在交易池里；十几分钟后又可能被一起打包，手续费照扣。链上的排法（实测 + 源码公式）：
+ *  1. 先看小费，但有封顶：小费 × 每块最多能放几笔，超过 u64 上限就都算满分。开通道现在付到约 0.0575 就满分，再多付没有用；
+ *  2. 都满分时，有效期先到的排前面。官方默认 512 块最吃亏；32 块的中位只等 4 块，过期没进块就作废，不扣钱。
+ *  所以：小费按最近区块的行情付，最多付到封顶线（从链上算，记在全队共用的 tip-market.json）；有效期默认 32 块，老是进不去再换别的。 */
+const MIN = 60_000, med = a => { const b = [...a].sort((x, y) => x - y); return b.length ? (b[Math.floor((b.length - 1) / 2)] + b[Math.ceil((b.length - 1) / 2)]) / 2 : 0; };
+function readMarket(file) { try { const j = JSON.parse(fs.readFileSync(file, "utf8")); return j && typeof j === "object" && !Array.isArray(j) ? j : {}; } catch { return {}; } }
+function writeMarket(file, change) {
+  const j = readMarket(file), now = Date.now(); change(j);
+  j.s = (j.s || []).filter(x => now - x[0] < 60 * MIN).slice(-60);
+  for (const k of ["hit", "miss"]) j[k] = (j[k] || []).filter(x => now - x[0] < 60 * MIN).slice(-300);
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(j));
+    for (let k = 0; ; k++) { try { fs.renameSync(tmp, file); break; } catch (e) { if (k >= 8) { fs.unlinkSync(tmp); break; } Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40); } }
+  } catch { /* 记不下来不影响推理 */ }
+  return j;
+}
+/** 一个区块的门槛：没满 = 0；满了 = 开通道交易里偏低的那 10% 付了多少（开通道太少就看全部交易）。 */
+export function blockFloor(open, all, full) {
+  if (!full) return 0;
+  const a = [...(open.length >= 3 ? open : all)].sort((x, y) => x - y);
+  return a.length ? a[Math.floor(a.length * 0.1)] : 0;
+}
+/** 按记录算：floor = 现在的门槛，want = 建议付多少（不超过封顶线 + 3%），era = 有效期。o = {base: 没有行情时付多少, min: 最少付多少} */
+export function tipPrice(j, now, o) {
+  const s = (j.s || []).filter(x => now - x[0] < 40 * MIN), near = s.filter(x => now - x[0] < 10 * MIN);
+  const cap = Number(j.sat?.open) > 0 ? Number(j.sat.open) : null;
+  let floor = s.length ? Math.max(near.length ? med(near.map(x => x[1])) : 0, med(s.map(x => x[1]))) : null;
+  if (floor !== null && cap) floor = Math.min(floor, cap);
+  let want = floor === null ? o.base : Math.max(o.min, floor * 1.35 + 0.005);
+  const last = k => (j[k] || []).filter(x => now - x[0] < 8 * MIN), miss = last("miss"), hit = last("hit");
+  const bad = L => { const m = miss.filter(L).length; return m >= 3 && m > hit.filter(L).length; };
+  const bump = bad(() => true);                                    // 自己人最近没进块的比进块的还多：行情没跟上，按没进去的价再加一半
+  if (bump) want = Math.max(want, med(miss.map(x => x[1])) * 1.5);
+  if (cap) want = Math.min(want, cap * 1.03);
+  const era = !bad(x => x[3] === 32) ? 32 : !bad(x => x[3] === 16) ? 16 : 64;
+  return { floor, want: Math.round(want * 1e4) / 1e4, bump, era };
+}
+/** 一笔交易小费付到多少就满分：u64 上限 ÷ 每块最多能放几笔（按重量和长度取小的）。events = 这个区块的事件，里面有每笔的重量。 */
+export function capTips(api, block, events) {
+  const n = x => BigInt(x.toString()), bw = api.consts.system.blockWeights, max = n(bw.maxBlock.refTime), base = n(bw.perClass.normal.baseExtrinsic.refTime);
+  const len = n(api.consts.system.blockLength.max.normal), out = {};
+  for (const e of events) {
+    if (!e.phase.isApplyExtrinsic || e.event.section !== "system" || !/^Extrinsic(Success|Failed)$/.test(e.event.method)) continue;
+    const x = block.extrinsics[e.phase.asApplyExtrinsic.toNumber()];
+    if (!x?.isSigned || x.method.section !== "computeChannel") continue;
+    const k = x.method.method === "timeout" ? "timeout" : x.method.method === "openChannelWithProfiledOffer" ? "open" : null;
+    if (!k) continue;
+    const w = n(e.event.data[e.event.data.length - 1].weight.refTime) - base, byW = max / (w > 0n ? w : 1n), byL = len / BigInt(x.encodedLength);
+    const m = byW < byL ? byW : byL, v = Number((2n ** 64n - 1n) / (m > 0n ? m : 1n)) / 1e18;
+    if (v > 0 && v < 1) out[k] = Math.max(out[k] || 0, Math.ceil(v * 1e5) / 1e5);
+  }
+  return out;
+}
+const within = (p, ms) => Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error("timeout")), ms).unref?.())]);
+export async function sampleMarket(api, file, blocks) {
+  const head = Number((await api.rpc.chain.getHeader()).number.toString()), rows = [];
+  let max = 0;
+  try { max = Number(api.consts.system.blockWeights.perClass.normal.maxTotal.unwrap().refTime.toString()); } catch { /* 读不到就都当满的 */ }
+  const spec = Number(api.runtimeVersion?.specVersion?.toString() || 0), old = readMarket(file).sat, sat = old?.spec === spec ? { ...old } : { spec, tries: 0 };
+  await Promise.all(blocks.map(async (back, ix) => {
+    const h = await api.rpc.chain.getBlockHash(head - back);
+    const [b, w] = await Promise.all([api.rpc.chain.getBlock(h), max ? api.query.system.blockWeight.at(h) : null]);
+    if (ix === 0 && !(sat.open && sat.timeout) && (sat.tries || 0) < 6) {     // 每个链版本只算一次（重量不会变）
+      sat.tries = (sat.tries || 0) + 1;
+      try { Object.assign(sat, capTips(api, b.block, await api.query.system.events.at(h))); } catch { /* 算不出来就只看行情 */ }
+    }
+    const open = [], all = [];
+    for (const x of b.block.extrinsics) {
+      if (!x.isSigned) continue;
+      const t = Number(x.tip.toString()) / 1e18;
+      all.push(t);
+      if (x.method.section === "computeChannel" && x.method.method.startsWith("openChannel")) open.push(t);
+    }
+    const full = !max || Number(w.normal.refTime.toString()) >= max * 0.9;
+    rows.push([Date.now(), Math.round(blockFloor(open, all, full) * 1e4) / 1e4, full ? 1 : 0, open.length]);
+  }));
+  return writeMarket(file, j => { j.s = [...(j.s || []), ...rows]; j.at = Date.now(); j.sat = sat; });
+}
+/** 现在付多少。行情旧了就抓两个区块（同一时间只有一个进程抓；抓不到就用旧的）。 */
+export async function marketTip(api, a, stats) {
+  let j = readMarket(a.file);
+  const now = Date.now(), p0 = tipPrice(j, now, a), age = now - (Number(j.at) || 0);
+  if (age > (p0.bump ? Math.min(a.every_ms, 100_000) : a.every_ms) || age < 0) {
+    const lock = a.file + ".lock";
+    let mine = false;
+    try { mine = now - fs.statSync(lock).mtimeMs > 40_000; } catch { mine = true; }
+    if (mine) {
+      try {
+        fs.writeFileSync(lock, String(process.pid)); fs.utimesSync(lock, new Date(), new Date());
+        j = await within(sampleMarket(api, a.file, [1, 8]), 15_000);
+        stats.tip_sampled = 1;
+      } catch (e) { stats.tip_sample_err = errText(e).slice(0, 80); }
+    }
+  }
+  return tipPrice(j, Date.now(), a);
+}
+const nap = ms => new Promise(r => setTimeout(r, ms).unref?.());
+/** 12-24 开通道自查：有时通道已经开成了，但“已进块”的通知没送到（代理断过线、节点忙），官方程序干等 2 分钟就放弃，通道白开。
+ *  这里提交 10 秒后每 6 秒到链上（已确认的区块）看一眼：通道在 = 开成了，按正常成功接着做；
+ *  账户序号已经用掉、通道却不在 = 被链上拒绝；有效期过了还没进块 = 作废，没花钱。通知先到就用通知的。只读链上状态，每次几百字节。 */
+export async function raceOpen(api, tx, main, want, stats, o = {}) {
+  const m = main.then(r => ({ r }), e => ({ e })), t0 = Date.now(), hex = x => x?.toHex?.().toLowerCase();
+  let over = false;
+  const look = (async () => {
+    await nap(o.first_ms ?? 10_000);
+    while (!over && Date.now() - t0 < (o.max_ms ?? 210_000)) {
+      try {
+        const h = await within(api.rpc.chain.getFinalizedHead(), 15_000);
+        const [ch, acc, head] = await within(Promise.all([api.query.computeChannel.channels.at(h, want.id), api.query.system.account.at(h, want.agent), api.rpc.chain.getHeader(h)]), 15_000);
+        if (ch.isSome) {
+          const c = ch.unwrap();
+          if (hex(c.agent) === want.agentHex && hex(c.agentKey) === want.agentKey && c.state.type === "Open") {
+            return { via: "poll", r: { txHash: tx.hash.toHex(), blockHash: h.toHex(), events: [{ section: "computeChannel", method: "ChannelOpened",
+              data: { channelId: want.id, agent: want.agent, miner: c.miner.toString(), escrow: c.escrow.toString(), measuredRoot: c.measuredRoot.toHex() } }] } };
+          }
+        } else if (tx.isSigned) {
+          // 有效期从签名时的区块算起；head0 是签名前一刻的链高，+8 是给签名那几秒留的。时间也要够，免得把还活着的交易当成作废
+          const era = tx.era?.isMortalEra ? tx.era.asMortalEra : null, dead = era && Date.now() - t0 >= Number(era.period) * (o.block_ms ?? 1800) ? era.death(want.head0 + 8) : null;
+          if (acc.nonce.toNumber() > tx.nonce.toNumber()) return { gone: "rejected", e: new Error("the open was included but no channel exists; it was rejected on chain") };
+          if (dead && head.number.toNumber() > dead) return { gone: "expired", e: new Error("the open expired before inclusion; nothing was spent") };
+        }
+      } catch { /* 这次没读到，下次再看 */ }
+      await nap(o.every_ms ?? 6_000);
+    }
+    return null;
+  })();
+  let x = await Promise.race([m, look.then(v => v ?? m)]);
+  if (x.gone === "rejected") x = await Promise.race([m, nap(o.grace_ms ?? 10_000).then(() => x)]);           // 通知里有被拒的具体原因，再等它一下
+  else if (x.e?.code === "TRANSACTION_UNCONFIRMED" && tx.isSigned) x = (await look) ?? x;                    // 通知说“不确定”：以自查为准
+  over = true;
+  if (x.via) stats.open_via = x.via;
+  if (x.gone) stats.open_dead = x.gone;
+  if (x.e) throw x.e;
+  return x.r;
+}
+/** 这笔开通道交易开成以后的通道号（官方公式：创世块 + 我们的地址 + 矿工 + 报价序号）。认不出来返回 null，那就不自查。 */
+export function openTarget(api, tx, agent, T) {
+  const M = tx?.method;
+  if (M?.section !== "computeChannel" || !/^openChannelWith(Profiled)?Offer$/.test(M.method)) return null;
+  const offer = M.args[0], key = M.args[4]?.toHex?.().toLowerCase();
+  if (!offer?.miner || !offer?.nonce || !key) return null;
+  const me = api.registry.createType("AccountId", agent), id = T.channelIdV1(api.genesisHash.toU8a(), me.toU8a(), offer.miner.toU8a().slice(-32), offer.nonce.toBigInt());
+  return { id: "0x" + Buffer.from(id).toString("hex"), agent, agentHex: me.toHex().toLowerCase(), agentKey: key };
+}
 /** 12-23：给 SDK 提交的交易（开通道）加小费，并记下从提交到确认用了多少秒。cfg.tip_flop = 0 时只计时、不加。
- *  小费是链上的标准字段，签名照旧由官方程序完成；找不到要挂的函数就什么都不改。 */
-async function patchTip(sdkRoot, cfg, stats, save) {
+ *  小费和有效期都是链上的标准字段，签名照旧由官方程序完成；找不到要挂的函数就什么都不改。
+ *  12-24：cfg.tip_auto = {file, base, min, max, every_ms} 时自动跟价；cfg.open_era = 32 时交易只在约 1 分钟内有效，过期作废、不扣钱。 */
+export async function patchTip(sdkRoot, cfg, stats, save) {
   const { FlopChainSubmitter } = await import(pathToFileURL(path.join(sdkRoot, "dist", "compute-channel", "flop-submitter.js")).href);
   const P = FlopChainSubmitter?.prototype;
+  let T = null;                                                 // 自查要用的官方公式；拿不到就只靠通知，和以前一样
+  if (cfg.open_check !== false) {
+    try {
+      T = await import(pathToFileURL(path.join(sdkRoot, "dist", "compute-channel", "transcript.js")).href);
+      if (typeof T.channelIdV1 !== "function") T = null;
+    } catch { T = null; }
+  }
   if (typeof P?.submitTransaction !== "function") { stats.tip = "no-hook"; return; }
-  const tip = Number(cfg.tip_flop) || 0, raw = tip > 0 && tip <= 0.2 ? BigInt(Math.round(tip * 1e6)) * 10n ** 12n : 0n;
-  stats.tip = raw > 0n ? tip : 0;
+  const auto = cfg.tip_auto && typeof cfg.tip_auto === "object" && cfg.tip_auto.file ? cfg.tip_auto : null, hard = auto ? 1 : 0.2;
+  let era = [16, 32, 64, 128, 256].includes(Number(cfg.open_era)) ? Number(cfg.open_era) : 0;
+  const fixed = Number(cfg.tip_flop) || 0;
+  let tip = fixed > 0 && fixed <= hard ? fixed : 0;
+  stats.tip = tip;
+  if (era) stats.era = era;
   const orig = P.submitTransaction;
   P.submitTransaction = async function (tx) {
-    if (raw > 0n && typeof tx?.signAndSend === "function") {
-      const send = tx.signAndSend.bind(tx);
-      tx.signAndSend = (who, opt, cb) => (typeof opt === "function" ? send(who, { tip: raw }, opt) : send(who, { ...opt, tip: raw }, cb));
+    const first = stats.open_s === undefined && stats.tip_skip === undefined;
+    if (auto && first) {
+      const top = Math.min(Number(auto.max) || 0, hard);
+      let p = { floor: null, want: Number(auto.base) || 0 };
+      try { p = await marketTip(this.api, auto, stats); } catch (e) { stats.tip_sample_err = errText(e).slice(0, 80); }
+      stats.tip_floor = p.floor; stats.tip_want = p.want;
+      if (era && p.era) stats.era = era = p.era;
+      tip = Math.min(p.want, top);
+      if (p.floor !== null && p.floor > 0 && tip <= p.floor) {        // 付到顶也排不进去：不提交，不占名额、不冒白付手续费的险
+        stats.tip = tip; stats.tip_skip = true; save();
+        throw new Error(`tip ${tip} is below the current inclusion floor ${p.floor}; nothing was submitted`);
+      }
+      stats.tip = tip;
     }
-    const t0 = Date.now(), first = stats.open_s === undefined;
-    try { const r = await orig.call(this, tx); if (first) stats.open_tx_ok = true; return r; }
-    catch (e) { if (first) stats.open_tx_ok = false; throw e; }
+    let pay = tip;
+    if (auto && !first && tip > 0) {                                 // 后面的交易（退押金）：封顶线比开通道高一点，按比例加；有效期一样用短的，不然排在最后
+      const sat = readMarket(auto.file).sat || {}, k = tx?.method?.method === "timeout" ? (Number(sat.timeout) || 0) / (Number(sat.open) || 1) || 1.2 : 1;
+      pay = Math.min(Math.ceil(tip * k * 1e4) / 1e4, hard);
+      stats.later = [...(stats.later || []), tx?.method?.method ?? "?"].slice(-5);
+    }
+    const raw = pay > 0 ? BigInt(Math.round(pay * 1e6)) * 10n ** 12n : 0n, extra = { ...(raw > 0n ? { tip: raw } : {}), ...(era ? { era } : {}) };
+    if (Object.keys(extra).length && typeof tx?.signAndSend === "function") {
+      const send = tx.signAndSend.bind(tx);
+      tx.signAndSend = (who, opt, cb) => (typeof opt === "function" ? send(who, extra, opt) : send(who, { ...opt, ...extra }, cb));
+    }
+    const t0 = Date.now();
+    const note = k => { if (auto && first) writeMarket(auto.file, j => { j[k] = [...(j[k] || []), [Date.now(), tip, Math.round((Date.now() - t0) / 1000), era]]; }); };
+    let want = null;
+    if (first && T) { try { want = openTarget(this.api, tx, this.payer, T); if (want) want.head0 = Number((await within(this.api.rpc.chain.getHeader(), 10_000)).number.toString()); } catch { want = null; } }
+    try { const main = orig.call(this, tx), r = await (want ? raceOpen(this.api, tx, main, want, stats) : main); if (first) stats.open_tx_ok = true; note("hit"); return r; }
+    catch (e) {
+      if (first) stats.open_tx_ok = false;
+      if (first && stats.open_dead) note(stats.open_dead === "expired" ? "miss" : "hit");
+      else if (e?.code === "TRANSACTION_UNCONFIRMED" && ["Timeout", "Invalid", "Dropped"].includes(e.status)) note("miss");
+      else if (!e?.code || e.code === "TRANSACTION_FINALIZED_FAILED") note("hit");      // 进了块、但被链上拒绝（报价被抢之类）：小费是够的
+      throw e;
+    }
     finally { if (first) { stats.open_s = Math.round((Date.now() - t0) / 1000); save(); } }
   };
 }

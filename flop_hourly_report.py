@@ -419,8 +419,40 @@ def cli_update_note():
     return ""
 
 
+def tip_note():
+    """开通道小费的行情（脚本自己记在 tip-market.json）：返回 (一行说明, 提醒)。没开自动跟价 = ("", "")。"""
+    o, d = jload(os.path.join(BASE, "mt-overrides.json"), {}), jload(os.path.join(BASE, "tip-market.json"), {})
+    if not isinstance(o, dict) or not isinstance(d, dict) or o.get("tip_auto") is not True:
+        return "", ""
+    try:
+        t = datetime.now().timestamp() * 1000
+        got = lambda k, m: [x for x in d.get(k) or [] if 0 <= t - x[0] < m * 60000]  # noqa: E731
+        med = lambda a: (sorted(a)[(len(a) - 1) // 2] + sorted(a)[len(a) // 2]) / 2  # noqa: E731
+        top, s, s10, hit, miss = float(o.get("tip_max") or 0.5), got("s", 40), got("s", 10), got("hit", 60), got("miss", 60)
+        if not s:
+            return "小费：最近 40 分钟没有行情", ""
+        fl = max(med([x[1] for x in s10]) if s10 else 0, med([x[1] for x in s]))
+        cap = (d.get("sat") or {}).get("open")                     # 封顶线：小费付到这里就满分了，再多付也不会更靠前
+        fl = min(fl, cap) if cap else fl
+        pay = med([x[1] for x in hit[-15:]]) if hit else None
+        n = len(hit) + len(miss)
+        line = f"小费：现在的门槛 {fl:.3f}" + (f"，我们付 {pay:.3f}" if pay is not None else "") + f"（上限 {top:g}）" + (f"；1h 开通道进块 {len(hit)}/{n}（{pct(len(hit), n)}）" if n else "")
+        if fl >= top:
+            return line, f"开通道的小费门槛 {fl:.2f} 已经超过上限 {top:g}：先不开通道了，要不要提高上限得你决定"
+        if len(miss) >= 10 and len(miss) > len(hit):
+            return line, f"开通道的交易大多没进区块（1h 没进 {len(miss)}、进了 {len(hit)}）：链上拥堵，小费没跟上"
+        if (min(fl * 1.35 + 0.005, cap * 1.03) if cap else fl * 1.35 + 0.005) >= top:
+            return line, f"开通道的小费门槛涨到 {fl:.2f}，快到上限 {top:g} 了"
+        return line, ""
+    except (TypeError, ValueError, IndexError, KeyError):
+        return "", ""
+
+
 # 其他提醒（最多 3 条，不重复结论里的）
 A = []
+TIP_LINE, TIP_UP = tip_note()
+if TIP_UP:
+    A.append(TIP_UP)
 CLI_UP = cli_update_note()
 if CLI_UP:
     A.append(CLI_UP)
@@ -431,7 +463,7 @@ if S["waste1"] > 10:
              + "（锁住的托管等通道超时能退回）")
 rpc_bad = fail1.get("开通道结果未知", 0) + fail1.get("RPC 状态已裁剪", 0)
 if S["a1"] >= 20 and rpc_bad > 0.3 * S["a1"]:
-    A.append(f"开通道结果未知 + RPC 状态已裁剪 {rpc_bad} 次（占尝试 {pct(rpc_bad, S['a1'])}）：RPC 不稳"
+    A.append(f"开通道结果未知 + RPC 状态已裁剪 {rpc_bad} 次（占尝试 {pct(rpc_bad, S['a1'])}）：RPC 不稳，或链上拥堵、小费不够"
              + (f"，1h 有 {rpc1['备用']} 次走备用 RPC" if rpc1["备用"] else ""))
 big = sorted(stuck.items(), key=lambda kv: -len(kv[1]))
 if big and N and len(big[0][1]) > 0.2 * N and big[0][0] != "CLI 太旧":
@@ -480,6 +512,8 @@ else:
 L.append(f"【{NAME}】{NOW.astimezone(CST):%m-%d %H:%M} 北京｜钱包 {NAME_N}｜手续费 {mult:.0f}×" if mult else f"【{NAME}】{NOW.astimezone(CST):%m-%d %H:%M} 北京｜钱包 {N}")
 L.append("")
 L.append(f"{v_inf[0]} 推理：{v_inf[1]}")
+if TIP_LINE:
+    L.append(TIP_LINE)
 L.append(f"{v_fau[0]} 领水：{v_fau[1]}")
 L.append(f"{v_vou[0]} 凭证：{v_vou[1]}")
 for a in A[:3]:

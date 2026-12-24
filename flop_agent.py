@@ -1170,7 +1170,8 @@ const finish = () => { process.stdout.write(JSON.stringify({ results: out }) + "
         else {
           try {
             const tx = api.tx.computeChannel[action](id);
-            await tx.signAsync(pair, { nonce: -1 });
+            const tip = Number(process.env.FLOP_RECLAIM_TIP) || 0, era = Number(process.env.FLOP_RECLAIM_ERA) || 0;
+            await tx.signAsync(pair, { ...(era ? { era } : { nonce: -1 }), ...(tip > 0 && tip <= 1 ? { tip: BigInt(Math.round(tip * 1e6)) * 10n ** 12n } : {}) });
             rec.tx_hash = (await api.rpc.author.submitExtrinsic(tx)).toHex();
             rec.result = "submitted";
             for (let i = 0; i < 40; i++) {  // 最多等 2 分钟看状态变化
@@ -1248,6 +1249,8 @@ def chain_channels(ids, apply):
     env.pop(PW_ENV, None)
     if apply:
         env[PW_ENV] = read_password()
+        if tip_cfg()["auto"]:
+            env["FLOP_RECLAIM_TIP"], env["FLOP_RECLAIM_ERA"] = str(reclaim_tip()), str(OPEN_ERA)
     cmd = [node, "-", str(pj), str(KEYSTORE), HTTP_RPC, "apply" if apply else "check", PW_ENV,
            str(RECLAIM_MARGIN_BLOCKS)] + ids
     try:
@@ -1297,7 +1300,7 @@ RECLAIM_MARGIN = Decimal(os.environ.get("FLOP_RECLAIM_MARGIN", "0.05"))   # 手�
 
 def reclaim_fee(action, mult):
     """回收一条过期通道（timeout / expireForceOpen）大约要付的手续费。"""
-    return RECLAIM_FEE_PER_MULT.get(str(action), RECLAIM_FEE_PER_MULT["timeout"]) * Decimal(mult)
+    return RECLAIM_FEE_PER_MULT.get(str(action), RECLAIM_FEE_PER_MULT["timeout"]) * Decimal(mult) + reclaim_tip()
 
 
 def reclaim_channels(addr, chans, rep, apply=None):
@@ -2420,13 +2423,20 @@ def spend_paid(s):
     return max(mp, Decimal(0))
 
 
-def qualifying_spend(settlements, since):
-    """since 之后的合格花费（矿工实得）合计，返回 (已确认的, 刚结算还没满 SPEND_CONFIRM_S 的)。"""
+def opened_before(s, t):
+    """这笔推理是不是在 t（上次领水）之前就开始了。12-23 用全网 24 万笔续领核对过：官方只算上次领水之后才开的通道，
+    领水前就开着、领水后才结算的不算，续领金额也不按它算。记录里没有开始时间的照旧算。"""
+    a = parse_time(s.get("started"))
+    return bool(a and t and a <= t)
+
+
+def qualifying_spend(settlements, since, opened=None):
+    """since 之后结算、并且在 opened（默认 = since）之后才开的合格花费（矿工实得）合计，返回 (已确认的, 刚结算还没满 SPEND_CONFIRM_S 的)。"""
     t_ok = now() - timedelta(seconds=SPEND_CONFIRM_S)
     done, fresh = Decimal(0), Decimal(0)
     for s in settlements:
         t = parse_time(s.get("time")) if isinstance(s, dict) else None
-        if not t or (since and t <= since):
+        if not t or (since and t <= since) or opened_before(s, opened or since):
             continue
         p = spend_paid(s)
         if p <= 0:
@@ -2455,10 +2465,10 @@ def spend_gap(claims, settlements):
     sm = parse_time(claims.get("spend_missing_at"))
     if claims.get("refill_needs_fresh_spend") and sm and sm > lt:
         since = sm
-    done, fresh = qualifying_spend(settlements, since)
+    done, fresh = qualifying_spend(settlements, since, lt)
     gap = REFILL_MIN_SPEND - done - fresh
     if gap <= 0 and sm and sm > lt:
-        nd, nf = qualifying_spend(settlements, sm)
+        nd, nf = qualifying_spend(settlements, sm, lt)
         if nd + nf <= 0:   # 被拒之后还没有任何新花费：至少要补一笔（金额按上面的累计口径）
             gap = max(REFILL_MIN_SPEND - done - fresh, Decimal("0.01"))
     return max(gap, Decimal(0))
@@ -2479,11 +2489,11 @@ def refill_ready(claims, settlements):
     sm = parse_time(claims.get("spend_missing_at"))
     if claims.get("refill_needs_fresh_spend") and sm and sm > lt:
         since = sm
-    done, fresh = qualifying_spend(settlements, since)
+    done, fresh = qualifying_spend(settlements, since, lt)
     if done < REFILL_MIN_SPEND:
         return False, f"最近一笔花费刚结算，等 {SPEND_CONFIRM_S // 60} 分钟确认（finalized）后再领"
     if sm and sm > lt:
-        nd, _ = qualifying_spend(settlements, sm)
+        nd, _ = qualifying_spend(settlements, sm, lt)
         if nd <= 0:
             return False, "被水龙头以缺少花费拒绝后的新花费刚结算，等确认后再领"
     return True, ""
@@ -2639,6 +2649,42 @@ def light_merge(claims):
         except OSError:
             pass
     return notes
+
+
+def chain_grant(name):
+    """链上扫到的“这个钱包上次领到水”的时间；没有 = None。
+    grant-chain.json 是可选文件，要自己扫链生成，格式 {"w": {"w001": {"b": 区块号, "t": "2026-12-24T12:00:00+08:00"}}}；没有这个文件就跳过。"""
+    w = read_cache_json(BASE_DIR / "grant-chain.json", {})
+    g = w.get("w") if isinstance(w, dict) else None
+    g = g.get(name) if isinstance(g, dict) else None
+    t = parse_time(g.get("t")) if isinstance(g, dict) else None
+    return t if t and t < now() else None
+
+
+def chain_merge(claims):
+    """12-24：第一次的 5 FLOP 链上已经到账、本地却没有成功记录（请求断在半路，之后又被同 IP 的主力挤停，没人再去查）：按链上的时间补一条。
+    只补“从来没有成功记录”的；有记录的一律不动。返回说明文字列表。"""
+    if isinstance(claims.get("last_success"), dict):
+        return []
+    name = wallet_name(WORKDIR)
+    t = chain_grant(name)
+    if not t:
+        return []
+    pend = claims.get("pending") if isinstance(claims.get("pending"), dict) else {}
+    old = 0 < _int_or(pend.get("nonce")) / 1000 < t.timestamp() + 5      # 到账之前发的那个 nonce，就是它领到的
+    rec = {"time": iso(t), "nonce": str(pend["nonce"]) if old else str(int(t.timestamp() * 1000)), "reconcile": False, "via": "chain",
+           "result": "success", "amount": 5, "transfer": "finalized", "finalized": True}
+    claims["last_success"] = dict(rec)
+    if old:
+        claims["pending"] = None
+    claims["next_claim_after"] = claims["next_claim_reason"] = None
+    claims["history"] = ((claims.get("history") or []) + [rec])[-200:]
+    save_json(CLAIMS, claims)
+    if faucet_ip():
+        r = _ip_rec(faucet_ip())
+        r["grants"].append({"time": iso(t), "by": name})
+        _ip_save(faucet_ip(), r)
+    return [f"链上查到第一次领水已经领到 5 FLOP（{iso(t)}），补上记录"]
 
 
 def claim_due(claims, settlements, state=None):
@@ -3948,7 +3994,7 @@ CUR_TIGHT = [False]
 def tight_reserve(mult):
     """紧预留：开通道 + 万一退款的实测手续费 + 0.002，按倍数放大（倍数 < 1 按 1 算）。"""
     m = max(Decimal(mult) if mult else GAS_REF_MULT, Decimal(1))
-    return ((OPEN_FEE_TIGHT + REFUND_FEE_TIGHT) * m + Decimal("0.002")).quantize(Decimal("0.001"), rounding=ROUND_UP)
+    return ((OPEN_FEE_TIGHT + REFUND_FEE_TIGHT) * m + Decimal("0.002") + tip_reserve()).quantize(Decimal("0.001"), rounding=ROUND_UP)
 
 
 def tight_ok(mult, balance, escrow, claims, settlements):
@@ -3962,7 +4008,7 @@ def tight_ok(mult, balance, escrow, claims, settlements):
 
 def last_chance_reserve(mult):
     """只留开通道的手续费（加 25% 余量：官方程序自己也会先核对这么多），不留“万一退款”那份。"""
-    return (OPEN_FEE_PER_MULT * Decimal(mult) * Decimal("1.25") + Decimal("0.02")).quantize(Decimal("0.001"), rounding=ROUND_UP)
+    return (OPEN_FEE_PER_MULT * Decimal(mult) * Decimal("1.25") + Decimal("0.02") + tip_reserve()).quantize(Decimal("0.001"), rounding=ROUND_UP)
 
 
 def last_chance_ok(mult, balance, escrow, claims, settlements):
@@ -4339,7 +4385,8 @@ def count_today(settlements):
 
 def held_no_more(state, claims, settlements):
     """之前记着“余额小、已经花够，先攒着”，现在又欠续领花费了（= 新领到了水）：不用再等。"""
-    return bool(state and "先攒着" in str(state.get("infer_retry_why") or "") and spend_gap(claims, settlements) > 0)
+    return bool(state and "先攒着" in str(state.get("infer_retry_why") or "")
+                and (spend_gap(claims, settlements) > 0 or refill_window(claims) is False))
 
 
 def wait_for_slot(state, rep):
@@ -4697,7 +4744,7 @@ def _inference_flow(addr, state, settlements, rep):
         rep.add("推理：第一次领水后的花费已经够了，剩下的不够再开一笔（或这次领水后已试满），等冷却结束第二次领水")
         return False
 
-    if held_no_more(_claims0 and state, _claims0, settlements):
+    if held_no_more(state, _claims0, settlements):
         state.pop("infer_retry_after", None)
         state.pop("infer_retry_why", None)
     if not wait_for_slot(state, rep):
@@ -4831,6 +4878,10 @@ def _inference_flow(addr, state, settlements, rep):
         rep.add(f"推理：余额 {fmt(balance)} FLOP 不足（至少需要 {fmt(CUR_MIN_ESCROW + CUR_RESERVE)} = 托管下限 {fmt(CUR_MIN_ESCROW)} + 留下 {fmt(CUR_RESERVE)}）；{reserve_why}")
         return False
 
+    _tw, _tf = tip_market()
+    if _tf is not None and _tf >= tip_cfg()["max"]:
+        retry_later(state, rep, f"链上拥堵：现在开通道要付 {fmt(_tf)} 以上的小费才进得去，超过上限 {fmt(tip_cfg()['max'])}，先不开（没花钱）", RNG.randint(400, 900))
+        return False
     _t_scan = time.time()
     cands = build_candidates(state, balance, settlements, rep)
     rep.add(f"  找矿工用时 {time.time() - _t_scan:.0f} 秒")
@@ -4915,6 +4966,12 @@ def _inference_flow(addr, state, settlements, rep):
             continue
         if result == "cli_old":
             retry_later(state, rep, "CLI 版本太旧，不支持链上新的运行时（要升级 @flop-labs/cli）；没开通道、没花钱，不算矿工失败", 600)
+            return False
+        if result == "open_expired":
+            retry_later(state, rep, "开通道没排进区块、已经作废（没花钱，不算矿工失败）", RNG.randint(60, 180))
+            return False
+        if result == "tip_high":
+            retry_later(state, rep, "链上拥堵，这个钱包这次付得起的小费排不进区块（没开通道、没花钱，不算矿工失败）", RNG.randint(400, 900))
             return False
         if result == "fee_high":
             retry_later(state, rep, f"官方 CLI 因链上手续费倍数超过 {CLI_FEE_CEILING:g} 倍拒绝开通道（没开通道、没花钱，不算矿工失败）",
@@ -5097,6 +5154,24 @@ MT_QUESTIONS = [
 ]
 
 
+CUR_FC = [None]            # 本轮首轮材料的分组：None = 没在测；[组, 字数]
+
+
+def fast_first_arm(ov):
+    """12-23 小样本测试（方案 D）：高速组里随机一部分，第一轮直接发长材料。mt-overrides.json 写
+    {"fast_first_share": 0.5, "fast_first_chars": 30000, "fast_first_until": "…"}；没写、过期、不是高速组都返回 None。分组记在 settlements 的 mt.fc 里。"""
+    CUR_FC[0] = None
+    try:
+        share, n = float(ov.get("fast_first_share") or 0), int(ov.get("fast_first_chars") or 0)
+    except (TypeError, ValueError):
+        return None
+    until = parse_time(ov.get("fast_first_until"))
+    if share <= 0 or n < 1000 or not until or now() >= until or FAST[0] != "fast":
+        return None
+    CUR_FC[0] = "long" if RNG.random() < share else "base"
+    return n if CUR_FC[0] == "long" else None
+
+
 def mt_build(prompts, m, stats_path):
     """多轮的材料：从推文题库里取一段连续的帖子拼成“社交媒体时间线”，每轮问一个关于它的短问题；材料每轮变长，直到上限。"""
     n = len(prompts)
@@ -5114,6 +5189,7 @@ def mt_build(prompts, m, stats_path):
         fc = max(500, int(ov.get("first_chars") or MT_FIRST_CHARS))
     except (TypeError, ValueError):
         fc = MT_FIRST_CHARS
+    fc = fast_first_arm(ov) or fc
     head = "下面是一批社交媒体帖子，按编号排列。请阅读后简短回答最后的问题。\n\n"
     doc = head + full[:fc]
     more = [full[i:i + MT_DOC_STEP] for i in range(fc, len(full), MT_DOC_STEP)]
@@ -5177,21 +5253,96 @@ def note_close_need(m, mts):
 TIP_MAX = Decimal("0.2")        # 小费再高也不超过这个数
 
 
+OPEN_ERA = int(os.environ.get("FLOP_OPEN_ERA", "32"))      # 12-24：开通道交易的有效期（区块，约 1 分钟）；0 = 用官方默认的 512（约 17 分钟）。小费都满分时，有效期短的排前面
+TIP_HARD_MAX = Decimal("1")    # 自动跟价时，tip_max 写得再高也不超过这个数
+TIP_EVERY_S = 300              # 行情（最近区块里开通道付多少小费才进得去）多久看一次
+
+
+def tip_cfg():
+    """mt-overrides.json 里和小费有关的设置：{"tip": 0.1, "tip_share": 1.0, "tip_auto": true, "tip_max": 0.5, "tip_min": 0.03}。
+    tip_auto = 自动跟价：按行情（不超过链上封顶线）在 tip_min 和 tip_max 之间定，没有行情时先付 tip；不写就是固定付 tip。"""
+    ov = read_cache_json(BASE_DIR / "mt-overrides.json", {})
+    ov = ov if isinstance(ov, dict) else {}
+    tip, auto = to_dec(ov.get("tip")) or Decimal(0), ov.get("tip_auto") is True
+    top = min(to_dec(ov.get("tip_max")) or Decimal("0.5"), TIP_HARD_MAX)
+    return {"tip": tip, "auto": auto and tip > 0, "max": top, "min": min(to_dec(ov.get("tip_min")) or Decimal("0.03"), top),
+            "share": ov.get("tip_share", 1.0), "only": ov.get("tip_wallets")}
+
+
+def tip_cap(d, kind="open"):
+    """小费的封顶线（open = 开通道，timeout = 回收押金）；还不知道 = 0。"""
+    v = (d.get("sat") or {}).get(kind) if isinstance(d, dict) and isinstance(d.get("sat"), dict) else None
+    return float(v) if isinstance(v, (int, float)) and 0 < v < 1 else 0.0
+
+
+def reclaim_tip():
+    """回收押金付多少小费：封顶线不一样，按开通道的比例换算。"""
+    t, d = tip_reserve(), read_cache_json(BASE_DIR / "tip-market.json", {})
+    a, b = tip_cap(d), tip_cap(d, "timeout")
+    return min(t * Decimal(str(round(b / a, 4) if a and b else 1.2)), tip_cfg()["max"]).quantize(Decimal("0.0001"), rounding=ROUND_UP) if t else t
+
+
+def tip_market():
+    """最近 20 分钟的行情：(建议付多少, 现在的门槛)；没开自动跟价或没有行情返回 (None, None)。算法和 flop_multiturn.mjs 的 tipPrice 一样：
+    按最近区块的行情付，最多付到链上的封顶线（开通道约 0.0575，再多付也不会更靠前）+ 3%。"""
+    c = tip_cfg()
+    d = read_cache_json(BASE_DIR / "tip-market.json", {}) if c["auto"] else None
+    if not isinstance(d, dict):
+        return None, None
+    now_ = time.time() * 1000
+    try:
+        near_ = lambda k, m: [x for x in d.get(k) or [] if 0 <= now_ - x[0] < m * 60000]  # noqa: E731
+        med = lambda a: float(sorted(a)[(len(a) - 1) // 2] + sorted(a)[len(a) // 2]) / 2  # noqa: E731
+        s, n10, n20 = near_("s", 40), near_("s", 10), near_("s", 20)
+        if not n20:
+            return None, None
+        floor = max(med([x[1] for x in n10]) if n10 else 0.0, med([x[1] for x in s]))
+        cap = tip_cap(d)
+        floor = min(floor, cap) if cap else floor
+        want = max(float(c["min"]), floor * 1.35 + 0.005)
+        miss, hit = near_("miss", 8), near_("hit", 8)
+        if len(miss) >= 3 and len(miss) > len(hit):
+            want = max(want, med([x[1] for x in miss]) * 1.5)
+        want = min(want, cap * 1.03) if cap else want
+        return Decimal(str(round(want, 4))), Decimal(str(round(floor, 4)))
+    except (TypeError, ValueError, IndexError, KeyError):
+        return None, None
+
+
+def tip_reserve():
+    """托管之外要给小费留多少（只在自动跟价时算；固定小费和以前一样，余额不够就不加）。"""
+    c = tip_cfg()
+    return min(tip_market()[0] or c["tip"], c["max"]) if c["auto"] else Decimal(0)
+
+
 def mt_tip(balance, escrow):
     """12-23：链上拥堵时给“开通道”交易加一点小费，排在不带小费的前面。mt-overrides.json 写 {"tip": 0.03, "tip_share": 1.0,
     "tip_wallets": ["w001"]}（不写 tip_wallets = 全部钱包，不写 tip_share = 每次都加）。余额紧的不加。返回小费（FLOP），0 = 不加。"""
-    ov = read_cache_json(BASE_DIR / "mt-overrides.json", {})
-    ov = ov if isinstance(ov, dict) else {}
-    tip = to_dec(ov.get("tip")) or Decimal(0)
+    c = tip_cfg()
+    tip, only = c["tip"], c["only"]
     try:
-        share = float(ov.get("tip_share", 1.0))
+        share = float(c["share"])
     except (TypeError, ValueError):
         share = 0.0
-    only = ov.get("tip_wallets")
-    if tip <= 0 or tip > TIP_MAX or RNG.random() >= share or (isinstance(only, list) and wallet_name(WORKDIR) not in only):
+    if tip <= 0 or tip > (TIP_HARD_MAX if c["auto"] else TIP_MAX) or RNG.random() >= share or (isinstance(only, list) and wallet_name(WORKDIR) not in only):
         return 0.0
-    fee = OPEN_FEE_PER_MULT * Decimal(str(_LAST_MULT[0] or GAS_REF_MULT)) * Decimal("1.3")
-    return float(tip) if balance is not None and balance - Decimal(escrow) - fee > tip + Decimal("0.1") else 0.0
+    return float(tip) if tip_left(balance, escrow) > tip else 0.0
+
+
+def tip_left(balance, escrow):
+    """付完押金和手续费以后，最多还拿得出多少付小费。"""
+    if balance is None:
+        return Decimal(0)
+    return balance - Decimal(escrow) - OPEN_FEE_PER_MULT * Decimal(str(_LAST_MULT[0] or GAS_REF_MULT)) * Decimal("1.25") - Decimal("0.02")
+
+
+def mt_tip_auto(balance, escrow):
+    """给 flop_multiturn.mjs 的自动跟价参数；没开、或这次不加小费 = None。"""
+    c = tip_cfg()
+    if not c["auto"]:
+        return None
+    return {"file": str(BASE_DIR / "tip-market.json"), "base": float(c["tip"]), "min": float(c["min"]), "every_ms": TIP_EVERY_S * 1000,
+            "max": float(max(Decimal(0), min(c["max"], tip_left(balance, escrow))).quantize(Decimal("0.0001"), rounding=ROUND_DOWN))}
 
 
 def mt_summary(mts):
@@ -5199,7 +5350,7 @@ def mt_summary(mts):
     if not mts:
         return None
     out = {k: mts.get(k) for k in ("turns", "gn", "target_gn", "cap", "stop", "error", "seconds")}
-    for k in ("max_duration", "usable_blocks", "wait_s", "rpc_retries", "block_s", "v", "h2", "ack_retries", "busy_waits", "first_tries", "ab", "tip", "open_s", "open_tx_ok", "fix", "ev", "ev_pause", "close"):
+    for k in ("max_duration", "usable_blocks", "wait_s", "rpc_retries", "block_s", "v", "h2", "ack_retries", "busy_waits", "first_tries", "ab", "tip", "tip_floor", "era", "open_via", "open_dead", "open_s", "open_tx_ok", "fix", "ev", "ev_pause", "close"):
         if mts.get(k) is not None:
             out[k] = mts.get(k)
     ts = sorted(float(x) for x in (mts.get("per_turn_s") or []) if isinstance(x, (int, float)))
@@ -5207,6 +5358,8 @@ def mt_summary(mts):
         out["turn_s"] = [ts[len(ts) // 2], ts[-1]]
     if mts.get("first_retry"):
         out["first_retry"] = True
+    if CUR_FC[0]:
+        out["fc"] = CUR_FC[0]
     if mts.get("errors"):
         out["turn_errors"] = len(mts["errors"])
     return out
@@ -5273,7 +5426,7 @@ def cycle_escrow(claims, settlements):
         if not isinstance(x, dict) or not x.get("counts_as_spend"):
             continue
         t = parse_time(x.get("time"))
-        if t and (not lt or t > lt):
+        if t and (not lt or t > lt) and not opened_before(x, lt):
             tot += to_dec(x.get("escrow")) or Decimal(0)
     return tot
 
@@ -5420,6 +5573,8 @@ def run_session(addr, m, settlements, rep, agent_state, prompts):
             pass
         _cfg = mt_build(prompts, m, mt_stats)
         _cfg["tip_flop"] = mt_tip(bal_before, m["escrow"])
+        _cfg["tip_auto"] = mt_tip_auto(bal_before, m["escrow"])
+        _cfg["open_era"] = OPEN_ERA
         save_json(WORKDIR / "mt-cfg.json", _cfg)
         sent = "@@MT@@"
         rep.add(f"    多轮长上下文：同一通道连续多轮，目标把 G_n 做到托管 {fmt(m['escrow'])} 的 {MT_FILL:.0%}（凭证 = G_n × 2e-8）")
@@ -5433,6 +5588,12 @@ def run_session(addr, m, settlements, rep, agent_state, prompts):
     mts = _safe_json(mt_stats, None) if mt else None
     mts = mts if isinstance(mts, dict) else None
     note_close_need(m, mts)
+    if mts and mts.get("tip_skip"):
+        rep.add(f"    没开通道：现在开通道要付约 {mts.get('tip_floor')} FLOP 小费才进得去，这次最多能付 {mts.get('tip')}（上限 {fmt(tip_cfg()['max'])}，也看余额够不够）；没提交、没花钱")
+        return "tip_high"
+    if mts and mts.get("tip_floor") is not None:
+        rep.add(f"    小费：付了 {mts.get('tip')} FLOP（现在的门槛约 {mts['tip_floor']}），{'进了区块' if mts.get('open_tx_ok') else '没成功'}，用时 {mts.get('open_s')} 秒"
+                + ("；通知没收到，是自己到链上查到通道已经开成的" if mts.get("open_via") == "poll" else ""))
     if mts and isinstance(mts.get("close"), dict):
         _c = mts["close"]
         rep.add(f"    结算：请求矿工 {_c.get('asks')} 次，等了 {_c.get('wait_s')} 秒，矿工登记证据 {_c.get('ev', '?')}/{mts.get('turns')} 笔"
@@ -5536,6 +5697,13 @@ def run_session(addr, m, settlements, rep, agent_state, prompts):
     if e.get("failure") or e.get("recovery"):
         rep.add(f"      诊断：failure={e['failure']} recovery={e['recovery']}")
     rep.add(f"      通道 {channel or '未创建/未知'}，链上状态 {state or '未查到'}，余额差 {fmt(spent)} FLOP")
+    dead = (mts or {}).get("open_dead")
+    if dead == "expired" and not state:
+        rep.add("      到链上查过：这笔开通道在有效期内没进区块，已经作废，没花钱")
+        return "open_expired"
+    if dead == "rejected" and not state:
+        rep.add("      到链上查过：这笔开通道进了区块但被拒绝（报价被抢先用掉、或矿工容量满），白付了一次手续费；不算矿工失败")
+        return "busy_paid"
     if pay_unknown:
         rep.add("      通道已在链上关闭，但区块浏览器读不到，判断不了有没有结算；先不算矿工失败，之后几轮会自动复查补记")
         return "unknown"
@@ -6028,7 +6196,7 @@ _LAST_MULT = [None]   # 本进程最近一次读到的倍数
 def fee_reserve(mult):
     """托管之外至少要留的钱：开通道手续费 + 万一超时要自己付的退款手续费 + 一点余量，向上取到 0.01。"""
     m = Decimal(mult) if mult else GAS_REF_MULT
-    need = (OPEN_FEE_PER_MULT + REFUND_FEE_PER_MULT) * m + FEE_MARGIN
+    need = (OPEN_FEE_PER_MULT + REFUND_FEE_PER_MULT) * m + FEE_MARGIN + tip_reserve()
     return max(FEE_RESERVE_FLOOR, need).quantize(Decimal("0.01"), rounding=ROUND_UP)
 
 
@@ -6036,7 +6204,7 @@ def max_affordable_mult(balance, escrow):
     """余额付完这次托管后，最高还能承受多大的手续费倍数（开通道 + 万一退款）。付不起返回 0。"""
     if balance is None or escrow is None:
         return Decimal(0)
-    left = Decimal(balance) - Decimal(escrow) - FEE_MARGIN
+    left = Decimal(balance) - Decimal(escrow) - FEE_MARGIN - tip_reserve()
     if left <= 0:
         return Decimal(0)
     return (left / (OPEN_FEE_PER_MULT + REFUND_FEE_PER_MULT)).quantize(Decimal("0.1"), rounding=ROUND_DOWN)
@@ -7687,6 +7855,10 @@ def cmd_run(args):
     state = load_json_or_die(STATE, {})
     claims = load_json_or_die(CLAIMS, {"history": []})
     _merged = light_merge(claims)
+    try:
+        _merged += chain_merge(claims)
+    except Exception as e:  # noqa: BLE001  补不了就等领水程序自己查
+        print(f"按链上记录补领水出错：{e!r}")
     for _n in _merged:
         print(_n)
     if any("领到" in x for x in _merged):      # 钱到了：之前因为余额小、付不起手续费之类记下的“过一阵再推理”作废
@@ -8558,6 +8730,8 @@ def small_stop():
 
 def small_hold(claims, settlements, balance):
     """余额小、已经花够续领：这一轮不再推理。读不到余额就照常。"""
+    if refill_window(claims) is False:
+        return False                 # 12-23：官方只查得到约 10 小时内的上次领水，过线的等不来续领，攒着没用：照常推理。官方恢复后自动变回先攒着
     return bool(small_stop() > 0 and balance is not None and balance < small_stop()
                 and isinstance(claims, dict) and claims.get("last_success") and spend_gap(claims, settlements) <= 0)
 
@@ -8609,6 +8783,9 @@ def build_ip_plan(old=None):
         if kind == "ok":
             groups.setdefault(val["key"], []).append(d)
     day = now() - timedelta(hours=24)
+    chain = (read_cache_json(BASE_DIR / "grant-chain.json", {}) or {}).get("w") or {}
+    inbox = {f.name.split(".")[0] for f in (BASE_DIR / "light-claims").glob("*.json") if (_safe_json(f, {}) or {}).get("final")
+             and ((_safe_json(f, {}) or {}).get("rec") or {}).get("result") == "success"} if (BASE_DIR / "light-claims").is_dir() else set()
     out = {"at": t, "paused": [], "starter": [], "hungry": [], "main": {}, "broke": {}}
     cnt = {"ips": len(groups), "ok": 0, "wait_refill": 0, "broke": 0, "empty": 0}
     prev_paused, prev_start = set(old.get("paused") or ()), set(old.get("starter") or ())
@@ -8622,6 +8799,7 @@ def build_ip_plan(old=None):
             s = _safe_json(d / "settlements.json", [])
             s = [x for x in s if isinstance(x, dict)] if isinstance(s, list) else []
             got = bool(c.get("last_success")) or any(isinstance(h, dict) and h.get("result") == "success" for h in c.get("history") or [])
+            got = got or d.name in inbox or d.name in chain      # 12-24：钱已经到了、只是本地还没记上：别停它，让它跑起来补记录
             info.append({"n": d.name, "got": got, "bal": _status_balance(d.name) or Decimal(0), "pending": _claim_in_flight(c.get("pending")),
                          "spent": got and spend_gap(c, s) <= 0,
                          "fed": any(x.get("ok") and (parse_time(x.get("time")) or day) > day for x in s[-60:])})

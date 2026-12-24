@@ -234,7 +234,7 @@ def expected(claims, st):
     if not lt:
         return 5.0, 0.0
     sp = sum(float(fa.to_dec(s.get("escrow")) or 0) for s in st if isinstance(s, dict)
-             and (s.get("ok") or s.get("channel_state") == "settled") and (fa.parse_time(s.get("time")) or lt) > lt)
+             and (s.get("ok") or s.get("channel_state") == "settled") and (fa.parse_time(s.get("time")) or lt) > lt and not fa.opened_before(s, lt))
     return min(100.0, max(10.0, 2 * sp)), sp
 
 
@@ -279,6 +279,11 @@ def candidates(cfg, taken=(), ips=()):
         cl, st = records(d)
         first = not isinstance(cl.get("last_success"), dict)
         pend = cl.get("pending") if isinstance(cl.get("pending"), dict) and cl["pending"].get("nonce") else None
+        rc = RESUME.get(n)
+        if rc and str((cl.get("last_success") or {}).get("nonce")) == str(rc["n"]):
+            rc = RESUME.pop(n, None) and None                    # 已经记上到账了
+        if rc:
+            pend = {"nonce": rc["n"], "maybe_paid": True}
         left, sure, hit = None, False, False
         if not first and head:
             b, sure, gt = WIN.grant(n, cl["last_success"])
@@ -291,7 +296,7 @@ def candidates(cfg, taken=(), ips=()):
         ready = first or fa.refill_ready(cl, st)[0]
         if left is not None and left > 0:
             inwin[n] = {"left": left, "need": fa.spend_gap(cl, st) > 0}
-        if n in taken or n in paused or n in boxed:              # boxed：有结果还没合并进记录的先放着
+        if n in taken or ((n in paused or n in boxed) and not rc):              # boxed：有结果还没合并进记录的先放着
             continue
         kind, val = fa._lookup(table, n)
         if kind != "ok":
@@ -311,17 +316,19 @@ def candidates(cfg, taken=(), ips=()):
         if not pend and not ready:
             continue
         lt = fa.parse_time((cl.get("last_success") or {}).get("time"))
-        if lt and (t - lt).total_seconds() < 120:
+        if lt and (t - lt).total_seconds() < 120 and not rc:
             continue
         e, sp = expected(cl, st)
         far = left is not None and left < -SLACK
         maybe_in = far and not sure and (WIN.block((fa.parse_time(cl["last_success"].get("time")) or t).timestamp()) or 0) > head - SPAN
         rank = R_FIRST if first or maybe_in else R_FAR if far else R_WIN      # maybe_in = 事后才查到的领水，说不准过没过线：试一次
-        if rank == R_WIN and not ready and not hit:              # 还没花够、只是有个旧 nonce 要复查：不急（hit = 链上看到这个 nonce 已经付过，查一下就能记上）
+        if rc:
+            rank = R_WIN
+        elif rank == R_WIN and not ready and not hit:              # 还没花够、只是有个旧 nonce 要复查：不急（hit = 链上看到这个 nonce 已经付过，查一下就能记上）
             rank = R_FIRST
         out.append({"name": n, "dir": str(d), "url": val["url"], "key": val["key"], "e": e, "sp": round(sp, 2), "first": first,
                     "age": round((t - lt).total_seconds() / 3600, 1) if lt else None, "left": left, "edge": head + left if left is not None else None, "rank": rank, "far": far and sure,
-                    "pend": str(pend["nonce"]) if pend else None, "paid": bool(pend and pend.get("maybe_paid"))})
+                    "pend": str(pend["nonce"]) if pend else None, "paid": bool(pend and pend.get("maybe_paid")), "rc": rc})
     if WIN:
         with WIN.lk:
             WIN.inwin = inwin
@@ -330,8 +337,12 @@ def candidates(cfg, taken=(), ips=()):
         out.sort(key=lambda w: (w["rank"], w["left"] if w["rank"] == R_WIN and w["left"] is not None else random.random() if w["rank"] == R_FAR else -w["e"]))
     else:
         out.sort(key=lambda w: -w["e"])
+    out.sort(key=lambda w: w["rc"] is None)                      # 手上有排队回执的最先接上
     seen, now_, wait, probes = set(ips), [], [], PROBE_N - int(cfg.get("_probing") or 0)
     for w in out:
+        if w["rc"]:                                              # 只是查结果，不占这个 IP
+            now_.append(w)
+            continue
         if w["key"] in seen:
             if w["rank"] == R_WIN:
                 wait.append(w)
@@ -356,7 +367,9 @@ def sign(ws):
     for w in ws:
         cl = fa._safe_json(Path(w["dir"]) / "last-claim.json", {}) or {}
         p = cl.get("pending") if isinstance(cl.get("pending"), dict) else None
-        if p and p.get("nonce"):                                 # 主脚本手上有没结果的 nonce：接着用它，不另起一个
+        if w.get("rc"):
+            w["pend"], w["paid"] = str(w["rc"]["n"]), True
+        elif p and p.get("nonce"):                               # 主脚本手上有没结果的 nonce：接着用它，不另起一个
             w["pend"], w["paid"] = str(p["nonce"]), bool(p.get("maybe_paid"))
         n0 = int(fa.next_nonce(cl))
         w["nonces"] = ([w["pend"]] if w["pend"] else []) + [str(n0 + i) for i in range(3)]
@@ -391,6 +404,10 @@ class Claim(threading.Thread):
         self.receipt, self.qat, self.done, self.tries, self.fwd, self.maybe = None, None, None, 0, 0, w["paid"]
         self.cf429 = self.neterr = self.sterr = 0
         self.t0, self.quit = time.time(), threading.Event()
+        if w.get("rc"):
+            self.receipt, self.qat, self.maybe, self.next_at = w["rc"]["rc"], w["rc"]["q"], True, time.time() + random.uniform(0, 5)
+            RESUME.pop(w["name"], None)
+            CNT["resumed"] += 1
 
     @property
     def nonce(self):
@@ -477,8 +494,9 @@ class Claim(threading.Thread):
         if st == 202:
             rc = j.get("receipt")
             if j.get("status") == "pending" and isinstance(rc, str) and re.fullmatch(r"0x[0-9a-f]{32}", rc):
+                self.sterr = 0                                    # 查得到 = 还在队里；之前零星的 502 不累加（12-24：队伍长时等 20 分钟以上，累加会误判成票丢了）
                 if self.receipt != rc:
-                    self.receipt, self.maybe, self.sterr = rc, True, 0
+                    self.receipt, self.maybe = rc, True
                     if self.qat is None:
                         self.qat = time.time()
                         CNT["queued"] += 1
@@ -504,7 +522,7 @@ class Claim(threading.Thread):
                 self.put({"result": "refused", "code": "FAUCET_REFUSED", "reason": reason, "message": str(j.get("error"))[:200]}, True)
                 return self.finish("transfer_failed")
             self.sterr += 1
-            if self.sterr >= 12:                                  # 回执查不到了：回到原来的 nonce 重发，水龙头会认得它
+            if self.sterr >= (12 if st < 500 else 90):            # 回执查不到了（5xx 是官方接口一时忙，多等一会儿）：回到原来的 nonce 重发，水龙头会认得它
                 self.receipt, self.sterr = None, 0
             return wait(10, 5)
         if st == 503 and reason in ("signing_held", "indexer_unavailable", "low_balance"):
@@ -587,6 +605,24 @@ def watch(live):
         STOP.wait(max(0.5, POLL_S - (time.time() - t)))
 
 
+RECF, RESUME = BASE / "light-claim-receipts.json", {}              # 停下来时还在排队的：回执记下来，重新启动后接着等，不用再挤一次入口
+
+
+def save_receipts(live):
+    try:
+        fa.save_json(RECF, {"at": time.time(), "w": {n: {"n": c.nonce, "rc": c.receipt, "q": c.qat} for n, c in list(live.items()) if c.receipt and not c.done}})
+    except OSError:
+        pass
+
+
+def load_receipts():
+    d = fa._safe_json(RECF, {})
+    if isinstance(d, dict) and time.time() - float(d.get("at") or 0) < 3600:
+        for n, x in (d.get("w") or {}).items():
+            if isinstance(x, dict) and re.fullmatch(r"0x[0-9a-f]{32}", str(x.get("rc"))) and x.get("n") and time.time() - float(x.get("q") or 0) < 7200:
+                RESUME[n] = x
+
+
 SPARE = []                                                        # 没有钱包在领的时候，借谁的代理看队伍
 
 
@@ -627,17 +663,19 @@ def main():
         print("已经有一个在跑")
         return
     t0, live, tsel, tsave = time.time(), {}, 0.0, 0.0
-    log("start", max=cfg.get("max"), pid=os.getpid())
+    load_receipts()
+    log("start", max=cfg.get("max"), pid=os.getpid(), resume=len(RESUME))
     threading.Thread(target=watch, args=(live,), daemon=True).start()
     seen_chain, pool = None, []
 
     def beat(extra=()):
+        save_receipts(live)
         try:
             WIN.publish()
         except OSError:
             pass
         fa.save_json(STATE, {"at": time.time(), "wallets": sorted(set(live) | set(pool) | set(extra)), "live": len(live), "pid": os.getpid(), "since": t0,
-                             "gate": dict(GATE), "queued": sum(bool(c.receipt) for c in list(live.values())), "count": dict(CNT)})
+                             "gate": dict(GATE), "ver": 6, "queued": sum(bool(c.receipt) for c in list(live.values())), "count": dict(CNT)})
     try:
         while time.time() - t0 < MAX_RUN_S:
             cfg = config()
@@ -651,7 +689,7 @@ def main():
                     for c in [c for c in live.values() if c.w["rank"] == R_FAR and not c.receipt][PROBE_N:]:
                         c.quit.set()
             if time.time() - tsel > SELECT_S or not tsel:
-                a, pool, held = candidates({**cfg, "_probing": sum(c.w["rank"] == R_FAR for c in live.values())}, set(live), {c.w["key"] for c in live.values()})
+                a, pool, held = candidates({**cfg, "_probing": sum(c.w["rank"] == R_FAR for c in live.values())}, set(live), {c.w["key"] for c in live.values() if not c.receipt or c.w["first"]})      # 已经排进队的只是查结果：同 IP 的下一个可以开始
                 if not SPARE:
                     SPARE.extend(random.sample(a, min(20, len(a))))
                 out_ = 0
@@ -689,6 +727,7 @@ def main():
     except Exception as e:  # noqa: BLE001  没有窗口可看：错误写进日志
         log("crash", why=repr(e)[:300])
     finally:
+        save_receipts(live)
         STOP.set()
         for c in list(live.values()):
             c.join(8)
