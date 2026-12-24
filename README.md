@@ -4,6 +4,8 @@
 
 这是个人写的非官方脚本，只用于 FLOP 测试网。
 
+想知道脚本有哪些功能、为什么这样做，看 [docs/features.md](docs/features.md)。
+
 ## 最简单的用法：交给 agent
 
 把下面这段发给能操作你电脑的 agent（Claude Code、Codex、Cursor 等）：
@@ -113,6 +115,7 @@ LOOP_JOBS=20 ./start.sh
 | `patch-cli-fee-ceiling.py` | 手续费补丁 |
 | `cli-upgrade/` | CLI 自动升级 |
 | `config-examples/` | 可选功能的配置示例 |
+| `docs/features.md` | 全部功能，以及每个功能为什么这样做 |
 | `docs/tips.md` | 小费说明：付多少、为什么、怎么设 |
 | `CHANGELOG.md` | 更新记录 |
 | `start.sh` / `start.ps1` | 启动（macOS、Linux / Windows） |
