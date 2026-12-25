@@ -158,18 +158,19 @@ Stop-Process -Id (Get-Content .\loop_runner.pid)         # Windows
 
 ## 可选功能（用户要才开，先跑稳再说）
 
-可选功能默认全关，要开就在 `agent100` 里放配置文件，`config-examples/` 有现成的例子。改完不用重启，下一次推理就生效；删掉文件就恢复原样。
+小费自动跟价和“每次最多 45 轮”默认就开着，不用设。其余可选功能默认全关，要开就在 `agent100` 里放配置文件，`config-examples/` 有现成的例子。改完不用重启，下一次推理就生效；删掉文件就恢复原样。
 
 **`agent100/mt-overrides.json`：推理的设置**（只留要用的几行）
 
 | 键 | 作用 |
 |---|---|
 | `h2_share`、`h2_ping_s` | 连接保活。代理会掐断空闲连接时打开，`1.0` 和 `15` 是全部推理每 15 秒保活一次 |
-| `tip_auto`、`tip`、`tip_share`、`tip_max`、`tip_min` | 开通道的小费。`tip_auto` 写 `true` 就自动跟价：按最近区块的行情付，最多付到链上的封顶线；读不到行情时先付 `tip`；任何时候不超过 `tip_max`。区块拥堵时建议打开，原理和每一项的意思见 [docs/tips.md](docs/tips.md) |
+| `tip_auto`、`tip`、`tip_share`、`tip_max`、`tip_min` | 开通道的小费。默认自动跟价：按最近区块的行情付，最多付到链上的封顶线（约 0.06）；读不到行情时先付 `tip`；任何时候不超过 `tip_max`（默认 0.2）。不想自动跟价就写 `"tip_auto": false`，完全不付就写 `"tip": 0`。原理和每一项的意思见 [docs/tips.md](docs/tips.md) |
 | `fast_share`、`fast_until`、`fast_escrow` | 让一部分推理（`0.5` 是一半）优先找高速矿工，单次押金最多放宽到 `fast_escrow`，不超过余额的三分之一。到 `fast_until` 自动停，日期自己改 |
 | `long_share`、`long_until` | 让一部分推理优先走长通道：单条时间更长，占名额更久。24 小时对比下来，每个名额每小时的凭证比短通道少，不建议开 |
 | `first_chars` | 第一轮发多长的文本（字符）。网络慢的电脑调小一点，第一轮更不容易超时 |
-| `settle_share` | 让一部分推理在结算前先等矿工把每一轮的记录登记上链，矿工没结算就反复请它结算，到通道到期为止。两天对比没有明显差别，一般不用开 |
+| `max_turns` | 一次推理最多做几轮，默认 45。矿工每轮都要登记一笔上链，轮数太多来不及登记完，整条通道就白做。不建议调高 |
+| `settle_share` | 让一部分推理在结算前先等矿工把每一轮的记录登记上链，矿工没结算就反复请它结算。**不建议开**：有些好矿工等到结算时才一次登记完，脚本会误以为它跟不上，中途停下来等，凭证反而少很多 |
 
 **`agent100/light-claim-config.json`：轻量领水程序（建议打开）**
 
@@ -196,7 +197,7 @@ Stop-Process -Id (Get-Content .\loop_runner.pid)         # Windows
 | 第一轮失败·已快退 | 矿工没回应，这笔托管到期后自动退回 |
 | 余额不够 | 手续费 100 倍时一次推理大约要 2.5 FLOP，等下次领水 |
 | 手续费超过官方 CLI 的上限 | 补丁没打上，回到第 3 步 |
-| 很多推理停在“结果未知”（`offer open outcome unknown`）、通道没开成 | 多半是区块满了，小费不够，交易排不进去。问过用户后，在 `agent100/mt-overrides.json` 里打开自动跟价：`{"tip": 0.06, "tip_auto": true, "tip_max": 0.2}`，见 [docs/tips.md](docs/tips.md) |
+| 很多推理停在“结果未知”（`offer open outcome unknown`）、通道没开成 | 多半是区块满了，交易排不进去。自动跟价默认开着，先看汇报里“小费”那一行的进块率；再看 `agent100/mt-overrides.json` 里是不是写了 `"tip_auto": false`、`"tip": 0`，或者 `tip_max` 太低。改之前先问用户，见 [docs/tips.md](docs/tips.md) |
 | “现在开通道要付……以上的小费，超过上限” | 行情高过了 `tip_max`，脚本先不开通道，没花钱。要不要提高上限由用户决定 |
 | CLI 太旧、`Unsupported runtime` | 链升级了。运行 `python3 cli-upgrade/cli_autoupdate.py --check` 看官方有没有出支持的版本：有就去掉 `--check` 再跑一次，没有就等，脚本每 10 分钟会自己再查 |
 | 没有代理清单、没有代理 | 回到第 4 步检查 `agent100/proxies.txt` |

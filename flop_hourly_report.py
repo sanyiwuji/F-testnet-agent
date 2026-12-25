@@ -422,13 +422,13 @@ def cli_update_note():
 def tip_note():
     """开通道小费的行情（脚本自己记在 tip-market.json）：返回 (一行说明, 提醒)。没开自动跟价 = ("", "")。"""
     o, d = jload(os.path.join(BASE, "mt-overrides.json"), {}), jload(os.path.join(BASE, "tip-market.json"), {})
-    if not isinstance(o, dict) or not isinstance(d, dict) or o.get("tip_auto") is not True:
+    if not isinstance(o, dict) or not isinstance(d, dict) or o.get("tip_auto", True) is not True or o.get("tip") == 0:
         return "", ""
     try:
         t = datetime.now().timestamp() * 1000
         got = lambda k, m: [x for x in d.get(k) or [] if 0 <= t - x[0] < m * 60000]  # noqa: E731
         med = lambda a: (sorted(a)[(len(a) - 1) // 2] + sorted(a)[len(a) // 2]) / 2  # noqa: E731
-        top, s, s10, hit, miss = float(o.get("tip_max") or 0.5), got("s", 40), got("s", 10), got("hit", 60), got("miss", 60)
+        top, s, s10, hit, miss = float(o.get("tip_max") or 0.2), got("s", 40), got("s", 10), got("hit", 60), got("miss", 60)
         if not s:
             return "小费：最近 40 分钟没有行情", ""
         fl = max(med([x[1] for x in s10]) if s10 else 0, med([x[1] for x in s]))

@@ -446,7 +446,7 @@ MT_FILL = float(os.environ.get("FLOP_MT_FILL", "0.92"))           # 目标把 G_
 MT_SETTLE_BLOCKS = int(os.environ.get("FLOP_MT_SETTLE_BLOCKS", "600"))   # G_n 不超过“矿工算力 × 这么多区块”，否则要等太久才能结算
 MT_CLOSE_MARGIN = int(os.environ.get("FLOP_MT_CLOSE_MARGIN", "330"))      # 通道寿命里留给合作结算的区块
 MT_MAX_SECONDS = int(os.environ.get("FLOP_MT_MAX_SECONDS", "600"))       # 多轮最多跑这么多秒
-MT_MAX_TURNS = int(os.environ.get("FLOP_MT_MAX_TURNS", "200"))
+MT_MAX_TURNS = int(os.environ.get("FLOP_MT_MAX_TURNS", "45"))      # 12-25：200 → 45。矿工每轮要登记一笔上链，轮数太多来不及登记完，整条通道就白做
 MT_MAX_TOKENS = str(int(os.environ.get("FLOP_MT_MAX_TOKENS", "48")))     # 每轮只要短回答：G_n 主要来自输入
 MT_DOC_CHARS = int(os.environ.get("FLOP_MT_DOC_CHARS", "8000"))          # 第 1 轮的材料长度（字）
 MT_DOC_STEP = int(os.environ.get("FLOP_MT_DOC_STEP", "6000"))            # 之后每轮追加多少字
@@ -5255,16 +5255,20 @@ TIP_MAX = Decimal("0.2")        # 小费再高也不超过这个数
 
 OPEN_ERA = int(os.environ.get("FLOP_OPEN_ERA", "32"))      # 12-24：开通道交易的有效期（区块，约 1 分钟）；0 = 用官方默认的 512（约 17 分钟）。小费都满分时，有效期短的排前面
 TIP_HARD_MAX = Decimal("1")    # 自动跟价时，tip_max 写得再高也不超过这个数
+TIP_DEF, TIP_MAX_DEF = Decimal("0.06"), Decimal("0.2")      # 12-25：没写 mt-overrides.json 也自动跟价；读不到行情时先付 0.06，最多 0.2
 TIP_EVERY_S = 300              # 行情（最近区块里开通道付多少小费才进得去）多久看一次
 
 
 def tip_cfg():
-    """mt-overrides.json 里和小费有关的设置：{"tip": 0.1, "tip_share": 1.0, "tip_auto": true, "tip_max": 0.5, "tip_min": 0.03}。
-    tip_auto = 自动跟价：按行情（不超过链上封顶线）在 tip_min 和 tip_max 之间定，没有行情时先付 tip；不写就是固定付 tip。"""
+    """mt-overrides.json 里和小费有关的设置：{"tip": 0.06, "tip_share": 1.0, "tip_auto": true, "tip_max": 0.2, "tip_min": 0.03}。
+    tip_auto = 自动跟价：按行情（不超过链上封顶线）在 tip_min 和 tip_max 之间定，没有行情时先付 tip。默认开；
+    写 "tip_auto": false 就固定付 tip（不写 tip = 不付），写 "tip": 0 就完全不付。"""
     ov = read_cache_json(BASE_DIR / "mt-overrides.json", {})
     ov = ov if isinstance(ov, dict) else {}
-    tip, auto = to_dec(ov.get("tip")) or Decimal(0), ov.get("tip_auto") is True
-    top = min(to_dec(ov.get("tip_max")) or Decimal("0.5"), TIP_HARD_MAX)
+    auto = ov.get("tip_auto", True) is True
+    tip = to_dec(ov.get("tip"))
+    tip = tip if tip is not None else TIP_DEF if auto else Decimal(0)
+    top = min(to_dec(ov.get("tip_max")) or TIP_MAX_DEF, TIP_HARD_MAX)
     return {"tip": tip, "auto": auto and tip > 0, "max": top, "min": min(to_dec(ov.get("tip_min")) or Decimal("0.03"), top),
             "share": ov.get("tip_share", 1.0), "only": ov.get("tip_wallets")}
 

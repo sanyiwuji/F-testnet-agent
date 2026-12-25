@@ -1,6 +1,7 @@
 {
   "h2_share": 1.0,
   "h2_ping_s": 15,
+  "max_turns": 45,
   "tip": 0.06,
   "tip_share": 1.0,
   "tip_auto": true,

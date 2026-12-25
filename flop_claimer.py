@@ -344,7 +344,7 @@ def candidates(cfg, taken=(), ips=()):
             now_.append(w)
             continue
         if w["key"] in seen:
-            if w["rank"] == R_WIN:
+            if lim and w["rank"] == R_WIN:                       # 没有窗口限制时按金额排，先占到 IP 的那个领完再换；这时还让位，两个会来回顶、谁都领不到
                 wait.append(w)
             continue
         if lim and w["rank"] == R_FAR:
