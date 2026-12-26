@@ -166,7 +166,8 @@ Stop-Process -Id (Get-Content .\loop_runner.pid)         # Windows
 |---|---|
 | `h2_share`、`h2_ping_s` | 连接保活。代理会掐断空闲连接时打开，`1.0` 和 `15` 是全部推理每 15 秒保活一次 |
 | `tip_auto`、`tip`、`tip_share`、`tip_max`、`tip_min` | 开通道的小费。默认自动跟价：按最近区块的行情付，最多付到链上的封顶线（约 0.06）；读不到行情时先付 `tip`；任何时候不超过 `tip_max`（默认 0.2）。不想自动跟价就写 `"tip_auto": false`，完全不付就写 `"tip": 0`。原理和每一项的意思见 [docs/tips.md](docs/tips.md) |
-| `fast_share`、`fast_until`、`fast_escrow` | 让一部分推理（`0.5` 是一半）优先找高速矿工，单次押金最多放宽到 `fast_escrow`，不超过余额的三分之一。到 `fast_until` 自动停，日期自己改 |
+| `fast_share`、`fast_until`、`fast_escrow` | 优先找高速矿工开大单，`1.0` 是全部、`0.5` 是随机一半。单次押金最多放宽到 `fast_escrow`，不超过余额的三分之一。余额够的话建议写 `1.0`：实测每个名额每小时的凭证是小单的 3 倍。到 `fast_until` 自动停，日期自己改 |
+| `grow_wallets`、`grow_escrow`、`grow_min`、`grow_big_min`、`grow_until` | 小钱包养大：让余额 10–15 的钱包也能开大单。默认关，还在观察。养号的完整做法和每一项的意思见 [docs/growing.md](docs/growing.md) |
 | `long_share`、`long_until` | 让一部分推理优先走长通道：单条时间更长，占名额更久。24 小时对比下来，每个名额每小时的凭证比短通道少，不建议开 |
 | `first_chars` | 第一轮发多长的文本（字符）。网络慢的电脑调小一点，第一轮更不容易超时 |
 | `max_turns` | 一次推理最多做几轮，默认 45。矿工每轮都要登记一笔上链，轮数太多来不及登记完，整条通道就白做。不建议调高 |
@@ -183,7 +184,7 @@ Stop-Process -Id (Get-Content .\loop_runner.pid)         # Windows
 
 **`agent100/ip-plan-config.json`：几个钱包共用一个代理 IP 时的分工**
 
-每个 IP 固定一个余额最多的钱包当主力，主力正常时，同 IP 上还没领到过水的钱包先停下，不再抢这个 IP 的领水机会。不会换 IP，也不会转钱。`hungry` 让 24 小时没出过凭证的 IP 优先排队；`small_stop` 让余额低于这个数的钱包花够续领就停，`0` 是关。监控网页的“每个 IP”那一页也要靠它。
+每个 IP 固定一个余额最多的钱包当主力，主力正常时，同 IP 上还没领到过水的钱包先停下，不再抢这个 IP 的领水机会。不会换 IP，也不会转钱。`hungry` 让 24 小时没出过凭证的 IP 优先排队；`small_stop` 让余额低于这个数的钱包花够续领就停，`0` 是关；想养号就写 15，见 [docs/growing.md](docs/growing.md)。监控网页的“每个 IP”那一页也要靠它。
 
 文件必须是合法的 JSON，写错了等于没写。可以先看 README 里的实测情况，再让用户决定。
 

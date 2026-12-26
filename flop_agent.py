@@ -4304,7 +4304,7 @@ def build_candidates(state, balance, settlements, rep):
         nf = sum(1 for c in out if is_fast(c))
         if arm == "fast":
             out, nf = fast_order(out)
-        out = [{**c, "arm": arm} for c in out]
+        out = [{**c, "arm": "grow" if GROW[0] else arm} for c in out]
         rep.add(f"  高速矿工测试：这次分在“{'高速优先，押金最多 ' + fmt(FAST_CAP[0]) if arm == 'fast' else '照旧'}”组，候选里高速的 {nf} 个")
     out = out[:MAX_CANDIDATES]
     rep.add(f"  候选矿工 {len(out)} 个（押金超过上限 {fmt(MAX_ESCROW)} 的 {too_high} 个，"
@@ -4844,7 +4844,7 @@ def _inference_flow(addr, state, settlements, rep):
                 + ("（这次领水后零头推理已试满）" if leftover_tries_left(state, claims_now) <= 0 else "")
                 + "，等冷却结束续领")
         return False
-    CUR_SPEND_ALL = spend_all_rule(stage, balance) and not (small_stop() > 0 and balance < small_stop())   # 余额小：只押最低的
+    CUR_SPEND_ALL = spend_all_rule(stage, balance) and not (small_stop() > 0 and balance < small_stop() and grow_cap(balance) is None)   # 余额小：只押最低的
     CUR_MIN_ESCROW, floor_why = min_escrow_for(claims_now, settlements)
     CUR_RESERVE, reserve_why = reserve_for(balance, claims_now, settlements)
     if CUR_LEFTOVER[0] and not _leftover_slot():
@@ -4885,6 +4885,14 @@ def _inference_flow(addr, state, settlements, rep):
     _t_scan = time.time()
     cands = build_candidates(state, balance, settlements, rep)
     rep.add(f"  找矿工用时 {time.time() - _t_scan:.0f} 秒")
+    _gb = grow_big_only(claims_now, settlements, balance)
+    if _gb:
+        cands = [c for c in cands if Decimal(str(c.get("escrow") or 0)) >= _gb]
+        if not cands:
+            state.pop("no_cand_since", None)
+            retry_later(state, rep, f"养大：已经花够续领，这次没有押金 {fmt(_gb)} 以上的合适矿工，先攒着", RNG.randint(1500, 3000))
+            return False
+        rep.add(f"  养大：已经花够续领，只开押金 {fmt(_gb)} 以上的大单，候选 {len(cands)} 个")
     if not cands:
         state.setdefault("no_cand_since", iso(now()))
         retry_later(state, rep, "没有可用的候选矿工（索引不可用、都在冷却、押金过高或余额不够）")
@@ -5479,16 +5487,59 @@ def long_test_arm(picked):
 FAST = [None]              # 本轮分到的组：None = 没在测；"base" = 照旧；"fast" = 高速矿工优先
 FAST_CAP = [None]          # fast 组这一轮的押金上限
 FAST_MIN_RATE = 12000      # 每通道速率（G/块）到这么多才算高速
+GROW = [False]             # 这一轮是不是按“小钱包养大”的办法做的（记在 settlements 的 arm = grow）
+
+
+def grow_cap(balance):
+    """小钱包养大（默认关，说明见 docs/growing.md）。mt-overrides.json 写
+    {"grow_wallets": "all" 或 ["w001"], "grow_escrow": 6.5, "grow_min": 10, "grow_big_min": 3, "grow_until": "2027-01-31T00:00:00+08:00"}：
+    名单里（"all" = 全部）的钱包余额到 grow_min 就不再“花够续领就停”，每次押金放宽到 grow_escrow、优先找高速矿工。续领给的是“到账那一刻已花押金 × 2”，
+    排队等水时接着花，领回来的更多。返回押金上限；没写、不在名单、过期、余额不够返回 None，和以前一样。"""
+    ov = read_cache_json(BASE_DIR / "mt-overrides.json", {})
+    names = ov.get("grow_wallets") if isinstance(ov, dict) else None
+    if balance is None or not (names == "all" or isinstance(names, list) and wallet_name(WORKDIR) in names):
+        return None
+    until = parse_time(ov.get("grow_until"))
+    try:
+        top, low = Decimal(str(ov.get("grow_escrow") or 6.5)), Decimal(str(ov.get("grow_min") or 10))
+    except (TypeError, ValueError, InvalidOperation):
+        return None
+    if not until or now() >= until or Decimal(balance) < low:
+        return None
+    return min(top, MAX_ESCROW)
+
+
+def grow_big_only(claims, settlements, balance):
+    """养大的钱包余额还不到 small_stop、又已经花够续领：再花只值得花在大单上。返回最低押金，其他情况返回 None。
+    12-26 试验里 10–15 FLOP 的钱包抢不到大单时会退回去开 1 FLOP 左右的小单，开 7 次成 1 次，白占名额。"""
+    if not GROW[0] or balance is None or not (small_stop() > 0 and balance < small_stop()) or spend_gap(claims, settlements) > 0:
+        return None
+    ov = read_cache_json(BASE_DIR / "mt-overrides.json", {})
+    try:
+        return Decimal(str(ov.get("grow_big_min", 3))) or None
+    except (AttributeError, TypeError, ValueError, InvalidOperation):
+        return Decimal(3)
 
 
 def fast_test_arm(balance):
     """12-23 高速矿工小样本测试。mt-overrides.json 写 {"fast_share": 0.25, "fast_until": "…", "fast_escrow": 15}：钱多的钱包随机抽 25%，
     押金上限放宽到 fast_escrow（另外不超过余额的三分之一、并至少留 4 FLOP），按“成功率 × 速率”挑矿工；其余照旧。分组记在 settlements 的 arm 里。"""
     FAST[0] = FAST_CAP[0] = None
+    GROW[0] = False
     if URGENT[0]:
         return None
     ov = read_cache_json(BASE_DIR / "mt-overrides.json", {})
     ov = ov if isinstance(ov, dict) else {}
+    g = grow_cap(balance) if CUR_SPEND_ALL and mt_bin() else None
+    if g:
+        try:
+            top = Decimal(str(ov.get("fast_escrow") or 15))      # 钱多的照样按余额的三分之一放宽，但不超过 fast_escrow
+        except InvalidOperation:
+            top = Decimal(15)
+        cap = min(max(g, min(balance / 3, top)), MAX_ESCROW, balance - max(CUR_RESERVE, Decimal(4)))
+        FAST[0], GROW[0] = "fast", True
+        FAST_CAP[0] = max(cap, min(MAX_ESCROW, SESSION_ESCROW)).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+        return "fast"
     try:
         share, top = float(ov.get("fast_share") or 0), Decimal(str(ov.get("fast_escrow") or 15))
     except (TypeError, ValueError, InvalidOperation):
@@ -8736,6 +8787,8 @@ def small_hold(claims, settlements, balance):
     """余额小、已经花够续领：这一轮不再推理。读不到余额就照常。"""
     if refill_window(claims) is False:
         return False                 # 12-23：官方只查得到约 10 小时内的上次领水，过线的等不来续领，攒着没用：照常推理。官方恢复后自动变回先攒着
+    if grow_cap(balance) is not None:
+        return False                 # 养大的钱包：等水的时候接着花
     return bool(small_stop() > 0 and balance is not None and balance < small_stop()
                 and isinstance(claims, dict) and claims.get("last_success") and spend_gap(claims, settlements) <= 0)
 

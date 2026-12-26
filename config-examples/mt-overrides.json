@@ -7,7 +7,7 @@
   "tip_auto": true,
   "tip_max": 0.2,
   "tip_min": 0.03,
-  "fast_share": 0.5,
+  "fast_share": 1.0,
   "fast_until": "2027-01-31T00:00:00+08:00",
   "fast_escrow": 15
 }
