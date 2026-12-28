@@ -511,6 +511,25 @@ else:
     NAME_N = str(N)
 L.append(f"【{NAME}】{NOW.astimezone(CST):%m-%d %H:%M} 北京｜钱包 {NAME_N}｜手续费 {mult:.0f}×" if mult else f"【{NAME}】{NOW.astimezone(CST):%m-%d %H:%M} 北京｜钱包 {N}")
 L.append("")
+
+
+def guard_brief():
+    """自检程序（flop_guard.py）最新的结果；没装、没开或 40 分钟没更新时返回 None。"""
+    g = jload(os.path.join(BASE, "guard-state.json"), None)
+    if not isinstance(g, dict) or not (jload(os.path.join(BASE, "guard-config.json"), {}) or {}).get("enabled"):
+        return None
+    t = NOW.timestamp()
+    fx = [f for f in g.get("fixes") or [] if isinstance(f, dict)]
+    return {"at": g.get("at"), "when": g.get("when"), "stale": t - num(g.get("at")) > 2400, "level": {"g": "green", "y": "yellow", "r": "red"}.get(g.get("level")),
+            "off": bool(g.get("off")), "items": [{k: i.get(k) for k in ("k", "n", "v", "lv", "note")} for i in g.get("items") or []], "need": [str(x)[:200] for x in g.get("need") or []][:8],
+            "fixes": [{"t": f.get("t"), "what": f.get("what"), "why": f.get("why"), "res": f.get("res")} for f in fx[-12:]],
+            "fix24": sum(t - num(f.get("t")) < 86400 for f in fx), "block": g.get("block") or {}, "h2_skip": sorted(g.get("h2_skip") or {}), "top": g.get("top") or [], "avg": g.get("avg"), "hist": (g.get("hist") or [])[-150:]}
+
+
+GUARD = guard_brief()
+if GUARD:
+    L.append(f"{ {'green': '🟢', 'yellow': '🟡', 'red': '🔴'}.get(GUARD['level'], '⚪')} 自检：{'40 分钟没更新' if GUARD['stale'] else {'green': '全部正常', 'yellow': '有几项要注意', 'red': '有异常'}.get(GUARD['level'], '-')}"
+             f"｜24h 自动修了 {GUARD['fix24']} 次" + (f"｜还要查 {len(GUARD['need'])} 件" if GUARD["need"] else ""))
 L.append(f"{v_inf[0]} 推理：{v_inf[1]}")
 if TIP_LINE:
     L.append(TIP_LINE)
@@ -600,6 +619,7 @@ DATA = {
     "lights": {"infer": {"level": LV[v_inf[0]], "text": v_inf[1]}, "faucet": {"level": LV[v_fau[0]], "text": v_fau[1]},
                "voucher": {"level": LV[v_vou[0]], "text": v_vou[1]}},
     "alerts": A[:3],
+    "guard": GUARD,
     "ips": ip_rows(),
     "infer": {"ok1": S["ok1"], "ok24": S["ok24"], "okw1": len(ok_w1), "okw24": len(ok_w24), "a1": S["a1"], "a24": S["a24"],
               "c1": S["c1"], "c24": S["c24"], "spent1": round(S["spent1"], 3), "spent24": round(S["spent24"], 3),

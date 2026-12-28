@@ -67,6 +67,64 @@ function fastExit(channelId, e) {
   EXIT(1);
 }
 
+/** 12-27：通道开好以后、第 1 轮开始之前还有一次握手（GET /session/info 两次、POST /session/open 一次）。矿工这时没接上（401、模型没准备好、超时、409…），
+ *  官方程序会一直等到通道到期再退款，占着名额 1–2 小时。这里：先原样再试几次（共约 70 秒，救得回来就接着做）；还不行就立刻退出，
+ *  押金等通道到期后由脚本自动回收（和“第 1 轮就失败”一样）。mt-overrides.json 写 "open_fail_fast": false 就恢复原来的做法。 */
+export const gate = { id: null, t: 0, served: false, done: false, timer: null };
+export function giveUp(stats, save, why) {
+  if (gate.done || gate.served || !gate.id) return;
+  gate.done = true; clearTimeout(gate.timer);
+  Object.assign(stats, { stop: "first_fail", error: ("handshake: " + why).slice(0, 300), seconds: Math.round((Date.now() - gate.t) / 1000) }); save();
+  fastExit(gate.id, new Error("handshake: " + why));
+}
+export function watchOpen(CC, cfg, stats, save) {
+  const orig = CC?.prototype?.openChannelWithOffer;
+  if (typeof orig !== "function") return false;
+  CC.prototype.openChannelWithOffer = async function (p) {
+    const r = await orig.call(this, p);
+    gate.id = r?.channelId ?? null; gate.t = Date.now(); gate.served = gate.done = false;
+    const s = Number(cfg.open_wait_s ?? 300);       // 兜底：不管卡在哪一步，这么久还没开始第 1 轮就退出
+    if (gate.id && s > 0) gate.timer = setTimeout(() => giveUp(stats, save, `first turn did not start within ${s}s`), s * 1000 * Number(cfg._wait_scale ?? 1));
+    return r;
+  };
+  return true;
+}
+export function handshakeFetch(orig, cfg, stats, save) {
+  const waits = cfg.open_waits_s ?? [3, 6, 12, 20, 30], scale = Number(cfg._wait_scale ?? 1), budget = Number(cfg.open_budget_s ?? 150) * 1000 * scale;
+  return async (input, init) => {
+    if (!gate.id || gate.served || gate.done) return orig(input, init);
+    let p; try { p = new URL(typeof input === "string" ? input : input?.url ?? String(input)).pathname; } catch { return orig(input, init); }
+    const info = p.endsWith("/session/info"), open = p.endsWith("/session/open");
+    if (!info && !open) return orig(input, init);
+    const signed = new Headers(init?.headers ?? {}).has("x-flop-signature");
+    let why = "", hard = false;
+    for (let i = 0; ; i++) {
+      try {
+        const r = await orig(input, { ...init, signal: AbortSignal.timeout(open ? 60_000 : signed ? 30_000 : 15_000) });
+        if (open) {
+          if (r.ok || r.status === 400) return r;                     // 400：链上还没看到这条通道，SDK 自己会接着等
+          hard = ![429, 500, 502, 503, 504].includes(r.status);
+          why = `miner /session/open → ${r.status} ${(await r.text().catch(() => "")).slice(0, 100)}`;
+        } else if (!signed) {
+          if (r.status < 500 && r.status !== 429) return r;             // 不带签名的那次本来就回 401（带着签名要用的口令）
+          why = `miner /session/info → ${r.status}`; await r.body?.cancel().catch(() => {});
+        } else if (r.ok) {
+          let ready = true;
+          try { ready = (await r.clone().json())?.is_ready === true; } catch { /* 读不懂就交给 SDK 自己判断 */ }
+          if (ready) { if (i) stats.hs_saved = why.slice(0, 80); return r; }
+          why = "miner model not ready"; await r.body?.cancel().catch(() => {});
+        } else { why = `miner /session/info → ${r.status}`; await r.body?.cancel().catch(() => {}); }
+      } catch (e) { why = `${open ? "/session/open" : "/session/info"}: ${errText(e)}`; }
+      if (hard || i >= waits.length || Date.now() - gate.t > budget) break;
+      stats.hs_tries = (stats.hs_tries ?? 1) + 1;
+      await sleep(waits[i] * 1000 * scale);
+      if (gate.done) break;
+    }
+    giveUp(stats, save, why);
+    throw new Error(why);
+  };
+}
+
 /** 每轮做完要把“确认”（ack / checkpoint）发给矿工，矿工收到才肯接下一轮。这一步网络出错就重试：
  *  矿工那边同一份确认可以重复收（SDK miner-host.recordAck：laggy agent re-acks → resume serving）。 */
 const ACK_RETRY_RE = /fetch failed|econn|socket|timed? ?out|terminated|aborted|hang up|busy|\b(429|500|502|503|504|52[0-4])\b/i;
@@ -204,6 +262,7 @@ export function install(CS, cfg, stats, save) {
   CS.prototype.chatTurn = async function (request, pre, persist, off) {
     if (!first) return orig.call(this, request, pre, persist, off);
     first = false;
+    gate.served = true; clearTimeout(gate.timer);          // 握手过了，开始第 1 轮
     const t0 = Date.now();
     const api = this.cfg?.chain?.chain?.api;
     try { patchProvider(api?._rpcCore?.provider ?? api?._options?.provider, stats, save); } catch { /* 没有也照常跑 */ }
@@ -272,6 +331,7 @@ export function install(CS, cfg, stats, save) {
         if (ch.isSome) {
           const c = ch.unwrap();
           if (c.sla.maxTurns !== undefined) maxTurns = BigInt(c.sla.maxTurns.toString());
+          if (BigInt(cfg.max_turns ?? 1024) < maxTurns) maxTurns = BigInt(cfg.max_turns ?? 1024);      // 12-27：每 6 轮会重读一次，原来在这里把我们自己的上限冲掉了（45 轮的上限其实没管用，最多做到 118 轮）
           maxDur = BigInt(c.sla.maxDuration.toString());
           openedAt = BigInt(c.openedAt.toString());
           base = auth && auth.isSome ? BigInt(auth.unwrap().toString()) : openedAt;
@@ -523,6 +583,8 @@ export function makeH2Fetch(origFetch, cfg, stats, save, opts = {}) {
       headers["accept-encoding"] = "identity";                // 不要压缩（这里不解压）
       headers["user-agent"] ??= "node";
       const body = init.body == null ? null : (typeof init.body === "string" ? Buffer.from(init.body, "utf8") : Buffer.from(init.body));
+      // 12-27：正文长度一定要带上。有的矿工服务器收到不带长度的开场请求，直接回 400 空内容，开着保活时在它那里一次都做不成
+      if (body !== null) headers["content-length"] = String(body.length);
       let settled = false, ctl = null, ended = false, stream, idle = null;
       const t0 = Date.now(), tag = `${headers[":method"]} ${u.pathname}`;
       const limitMs = Number(cfg.h2_idle_s ?? 300) * 1000 * Number(cfg._wait_scale ?? 1);   // 和 Node 自带 fetch 一样：5 分钟等不到响应头 / 正文没动静就放弃
@@ -605,8 +667,8 @@ async function patchWsClass(cliPath, stats, save) {
 
 /** 12-24 自动跟价：区块满的时候，开通道的交易排不进去就一直卡在交易池里；十几分钟后又可能被一起打包，手续费照扣。链上的排法（实测 + 源码公式）：
  *  1. 先看小费，但有封顶：小费 × 每块最多能放几笔，超过 u64 上限就都算满分。开通道现在付到约 0.0575 就满分，再多付没有用；
- *  2. 都满分时，有效期先到的排前面。官方默认 512 块最吃亏；32 块的中位只等 4 块，过期没进块就作废，不扣钱。
- *  所以：小费按最近区块的行情付，最多付到封顶线（从链上算，记在全队共用的 tip-market.json）；有效期默认 32 块，老是进不去再换别的。 */
+ *  2. 都满分时，有效期先到的排前面。官方默认 512 块最吃亏；越短越靠前，过期没进块就作废，不扣钱。
+ *  所以：小费按最近区块的行情付，最多付到封顶线（从链上算，记在全队共用的 tip-market.json）；有效期默认 16 块，老是进不去再换别的。 */
 const MIN = 60_000, med = a => { const b = [...a].sort((x, y) => x - y); return b.length ? (b[Math.floor((b.length - 1) / 2)] + b[Math.ceil((b.length - 1) / 2)]) / 2 : 0; };
 function readMarket(file) { try { const j = JSON.parse(fs.readFileSync(file, "utf8")); return j && typeof j === "object" && !Array.isArray(j) ? j : {}; } catch { return {}; } }
 function writeMarket(file, change) {
@@ -638,7 +700,8 @@ export function tipPrice(j, now, o) {
   const bump = bad(() => true);                                    // 自己人最近没进块的比进块的还多：行情没跟上，按没进去的价再加一半
   if (bump) want = Math.max(want, med(miss.map(x => x[1])) * 1.5);
   if (cap) want = Math.min(want, cap * 1.03);
-  const era = !bad(x => x[3] === 32) ? 32 : !bad(x => x[3] === 16) ? 16 : 64;
+  // 12-27：默认从 32 改成 16。区块满时快过期的先排：同样的小费，16 块的只等约 11 块、合计成 76–81%；32 块的要等约 27 块，等到了报价也常被抢走，合计只成 36–62%
+  const era = !bad(x => x[3] === 16) ? 16 : !bad(x => x[3] === 32) ? 32 : 64;
   return { floor, want: Math.round(want * 1e4) / 1e4, bump, era };
 }
 /** 一笔交易小费付到多少就满分：u64 上限 ÷ 每块最多能放几笔（按重量和长度取小的）。events = 这个区块的事件，里面有每笔的重量。 */
@@ -855,6 +918,12 @@ async function main() {
       const { notifyMinerClose } = await import(pathToFileURL(path.join(sdkRoot, "dist", "compute-channel", "transport-http.js")).href);
       patchClose(ChannelSession, cfg, stats, save, notifyMinerClose);
     } catch (e) { stats.fix = "err: " + errText(e).slice(0, 80); }
+  }
+  if (cfg.open_fail_fast !== false && cfg.fast_fail !== false) {
+    try {
+      const { ComputeChannelChainClient } = await import(pathToFileURL(path.join(sdkRoot, "dist", "compute-channel", "chain.js")).href);
+      if (watchOpen(ComputeChannelChainClient, cfg, stats, save)) { globalThis.fetch = handshakeFetch(globalThis.fetch, cfg, stats, save); stats.hs = 1; }
+    } catch (e) { stats.hs = "err: " + errText(e).slice(0, 80); }
   }
   try { await patchTip(sdkRoot, cfg, stats, save); } catch (e) { stats.tip = "err: " + errText(e).slice(0, 80); }
   const args = cliArgs.map(a => (a === "@@MT@@" ? cfg.first : a));

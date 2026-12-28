@@ -473,7 +473,8 @@ MT_EST_BLOCKS = int(os.environ.get("FLOP_MT_EST_BLOCKS", "870"))          # 估�
 RATE_STORAGE_PREFIX = "130ba67ef498736437f36679a246a754648e6b8e92ce856eade5e985d5c8c9fe"   # twox128(ComputeChannel)+twox128(MinerCapacityReservationRate)
 CUR_HIGH_ESCROW = [None]    # 本轮这个钱包能用的高档托管上限；None = 只用便宜档
 MT_OVERRIDABLE = ("fill", "close_margin_blocks", "max_blocks", "turn_budget_s", "max_wall_s", "max_doc_chars", "max_turns",
-                  "first_retry_within_s", "fast_fail", "max_fails", "min_doc_chars", "h2_ping_s")   # mt-overrides.json 里能改的键（不用重启 runner）
+                  "first_retry_within_s", "fast_fail", "max_fails", "min_doc_chars", "h2_ping_s",
+                  "open_fail_fast", "open_wait_s")   # mt-overrides.json 里能改的键（不用重启 runner）
 MT_PRICE = Decimal("2e-8")          # 每 G_n 的价格 = 每 G_n 的凭证（链上 modelRegistry.marketStates.epochPricePerGflop = 2e10 raw）
 CAP_STORAGE_PREFIX = "539f98b909cfe8e8302962f85ef79ea25bb3ebca2f8052bb57cc401c9814665f"   # twox128(HwCalibration)+twox128(BenchmarkBurstCaps)
 CAP_LEASE_BLOCKS = 604800           # hwCalibration.calibrationLeaseBlocks：校准过了这么多区块就失效
@@ -4262,7 +4263,7 @@ def build_candidates(state, balance, settlements, rep):
                     if esc > cap or esc > balance - CUR_RESERVE:
                         offer_high += 1
                         continue
-                    why = miner_filter(make_rec(c, info, esc), "post") or (fleet_excluded(c["miner"]) and "全队连续失败")
+                    why = miner_filter(make_rec(c, info, esc), "post") or (fleet_excluded(c["miner"]) and "全队连续失败") or house_bad(c.get("endpoint"))
                     if why:
                         rej[why] = rej.get(why, 0) + 1
                         continue
@@ -5218,7 +5219,7 @@ def mt_build(prompts, m, stats_path):
     except (TypeError, ValueError):
         share = None
     if share is not None:
-        on = RNG.random() < share
+        on = RNG.random() < share and house_key(m.get("endpoint")) not in guard_lists()[1]      # 12-27：自检发现一开保活就连不上的那几家不用
         cfg["h2_ping_s"] = (cfg.get("h2_ping_s") or 15) if on else 0
         cfg["ab"] = "h2" if on else "base"
     try:   # 12-23 结算补救（启动器 v2.7）：按矿工登记证据的进度走走停停，结算没成就反复请求直到通道到期。mt-overrides.json 写
@@ -5561,7 +5562,7 @@ def is_fast(c):
 def fast_order(cands):
     """fast 组的尝试顺序：高速矿工在前，按“估计每小时凭证”² 加权随机（见 real_rate）；都不行再用其余的。"""
     def w(c):
-        return max((float(c.get("real") or 0) * 10 * (1.3 if c.get("avail") else 1.0)) ** 2, 1e-9)
+        return max((float(c.get("real") or 0) * 10 * (1.3 if c.get("avail") else 1.0)) ** 2 * flop_factor(c), 1e-9)
     f = [c for c in cands if is_fast(c)]
     f.sort(key=lambda c: RNG.random() ** (1.0 / w(c)), reverse=True)
     ids = {id(c) for c in f}
@@ -5661,7 +5662,8 @@ def run_session(addr, m, settlements, rep, agent_state, prompts):
     if mts and not mts.get("turns") and mts.get("stop") == "first_fail":
         rep.add(f"    多轮：第 1 轮就失败（{str(mts.get('error') or '')[:80]}），已立刻退出，不占着名额等通道到期；通道到期后再回收")
         try:
-            slow = float(mts.get("seconds") or 0) >= 40 and "fetch failed" in str(mts.get("error") or "").lower()
+            slow = float(mts.get("seconds") or 0) >= 40 and "fetch failed" in str(mts.get("error") or "").lower() \
+                and not str(mts.get("error")).startswith("handshake")      # 12-27：握手没接上，不是第 1 轮太慢
         except (TypeError, ValueError):
             slow = False
         if slow:   # 等了 40 秒以上连接被掐断：这个矿工第 1 轮太慢，这台电脑的代理等不了（Windows 的代理约 53 秒就断）
@@ -6426,6 +6428,84 @@ def endpoint_owner(url):
     return "@" + ".".join(h[-n:]) if len(h) >= 2 else ""
 
 
+# 12-27：矿工会突然变差（做完不结算、或者通道开了却没接上），而 real_rate 看的是 72 小时，反应太慢。最近 house_h 小时里同一家坏了 ≥ house_min 次、
+# 占比 ≥ house_rate，就先不选这一家；坏记录过了 house_h 小时自动恢复。用 48–72 小时的真实记录回放选的参数：会被挡掉的那些每名额小时
+# 只出 0.10–0.14 凭证，其余 0.33–0.46。mt-overrides.json 可以改 {"house_h": 6, "house_min": 2, "house_rate": 0.5}；"house_h": 0 = 关。
+SHARED_SUFFIX = ("sslip.io", "nip.io", "duckdns.org", "ts.net", "trycloudflare.com", "ngrok.io", "ngrok-free.app", "ngrok.app", "dedyn.io",
+                 "ddns.net", "github.io", "gradio.live", "runpod.net", "vast.ai")      # 公用域名：下一级才是不同的人
+
+
+def house_cfg():
+    ov = read_cache_json(BASE_DIR / "mt-overrides.json", {})
+    ov = ov if isinstance(ov, dict) else {}
+    try:
+        return float(ov.get("house_h", 6)), max(int(ov.get("house_min", 2)), 1), float(ov.get("house_rate", 0.5))
+    except (TypeError, ValueError):
+        return 6.0, 2, 0.5
+
+
+def house_key(url):
+    h = (urllib.parse.urlsplit(str(url or "")).hostname or "").lower().split(".")
+    if len(h) < 2:
+        return ""
+    n = 3 if (len(h) >= 3 and len(h[-1]) == 2 and h[-2] in ("com", "co", "net", "org", "gov")) or ".".join(h[-2:]) in SHARED_SUFFIX else 2
+    return ".".join(h[-n:])
+
+
+def is_dud(s):
+    """“做成”了、钱也付了，但几乎没有凭证（12-27：有的矿工每轮要从押金里扣 3 FLOP 手续费，做 1 轮就说预算不够，收走 5.5 FLOP，凭证 0.001）。"""
+    if not s.get("ok"):
+        return False
+    m = s.get("mt") if isinstance(s.get("mt"), dict) else {}
+    if m.get("gn") is None:
+        return False
+    return _int_or(m.get("gn")) * 2e-8 < 0.02 and (to_dec(s.get("net_spent")) or Decimal(0)) > Decimal("2.5")
+
+
+def house_result(s):
+    """这条推理记录对矿工那一家算什么：1 = 做成；-1 = 做完没结算 / 通道开了一轮都没做；0 = 不算（被拒、交易没进区块、我们这边超时等）。"""
+    if s.get("ok"):
+        return -1 if is_dud(s) else 1
+    e = s.get("error")
+    m = str(e.get("message") if isinstance(e, dict) else e or "")
+    if any(k in m for k in ("OfferNonceUsed", "FullyReserved", "OfferExpired", "offer open outcome")):
+        return 0
+    if "cooperative settlement outcome" in m:
+        return -1
+    return -1 if "channel 0x" in m and not (s.get("mt") or {}).get("turns") else 0
+
+
+GUARD_FRESH_S = 2400
+
+
+def guard_lists():
+    """12-27：自检程序（flop_guard.py）算好的名单：block = 先停用的矿工家，h2_skip = 不用连接保活的矿工家。40 分钟没更新的 block 不算数。"""
+    d = read_cache_json(BASE_DIR / "guard-lists.json", {})
+    if not isinstance(d, dict):
+        return None, {}
+    try:
+        age = time.time() - float(d.get("at") or 0)
+    except (TypeError, ValueError):
+        return None, {}
+    block = d.get("block") if isinstance(d.get("block"), dict) and 0 <= age < GUARD_FRESH_S else None
+    return block, d.get("h2_skip") if isinstance(d.get("h2_skip"), dict) else {}
+
+
+def house_bad(endpoint):
+    """这一家最近老是不结算 / 接不上：返回说明，否则 None。"""
+    h, low, rate = house_cfg()
+    if h <= 0:
+        return None
+    g = guard_lists()[0]
+    if g is not None:                        # 自检程序在跑：听它的（它看的是“失败率高而且产出低”，不会误停产出好的大户）
+        return "这一家最近老是不结算或接不上，先停用" if house_key(endpoint) in g else None
+    fleet_miner_stats()
+    x = (_FLEET.get("house") or {}).get(house_key(endpoint))
+    if not (isinstance(x, list) and len(x) >= 2) or x[0] < low or x[0] / (x[0] + x[1]) < rate:
+        return None
+    return "这一家最近老是不结算或接不上，先停用"
+
+
 def real_rate(c):
     """估这个矿工每占用 1 小时名额实际能出多少凭证（含失败）。返回 (估计, 标称)。12-23 实测：标称速率 4 万的一批矿工每小时只有 0.01–0.03，
     标称 2 万的有 0.3–0.8。先按标称打 45 折（速率最多按 2.5 万算），再用同一家的实测、最后用它自己的实测修正。"""
@@ -6437,6 +6517,44 @@ def real_rate(c):
             w = min(1.0, 3.0 / x[2])         # 最多顶 3 小时的样本，旧账不会一直压着
             r = (x[3] * w + 0.5 * r) / (x[2] * w + 0.5)
     return r, nominal
+
+
+def flop_factor(c):
+    """12-28：FLOP 不够花的时候，挑矿工还要看每 FLOP 换多少凭证：(这家 + 这台的实测 ÷ 全队平均) ^ flop_weight，限制在 0.02–4。
+    mt-overrides.json 的 flop_weight：0 = 不看（只看每名额小时），默认 1，越大越省 FLOP。样本少的往平均值靠（先按花过 8 FLOP 的平均水平算）。"""
+    if "fw" not in _FLEET:
+        try:
+            _FLEET["fw"] = min(4.0, max(0.0, float(read_cache_json(BASE_DIR / "mt-overrides.json", {}).get("flop_weight", 1))))
+        except (AttributeError, TypeError, ValueError):
+            _FLEET["fw"] = 1.0
+        L = [x for k, x in fleet_miner_stats().items() if isinstance(x, list) and len(x) >= 5 and x[4] > 0 and not str(k).startswith("5")]      # 只加各家的（矿工地址都是 5 开头，免得重复算）
+        sp = sum(x[4] for x in L)
+        _FLEET["vpf"] = sum(x[3] for x in L) / sp if sp > 50 else 0.0
+        g = read_cache_json(BASE_DIR / "guard-lists.json", {})       # 自检每 10 分钟算一次最近 6 小时的价钱：{家: [条数, 凭证, 花掉的 FLOP]}
+        try:
+            _FLEET["price"] = g["price"] if 0 <= time.time() - float(g["at"]) < GUARD_FRESH_S and isinstance(g["price"], dict) and float(g["vpf"]) > 0 and float(g["vses"]) > 0 else None
+            _FLEET["pavg"] = (float(g["vpf"]), float(g["vses"])) if _FLEET["price"] is not None else None
+        except (KeyError, TypeError, ValueError):
+            _FLEET["price"] = None
+    b, avg = _FLEET["fw"], _FLEET["vpf"]
+    if b <= 0:
+        return 1.0
+    if _FLEET["price"] is not None:          # 矿工会突然涨价、少给（实测有一家：以前 10 FLOP 换 0.4 凭证，突然变成 13 FLOP 换 0.25），72 小时的旧账反应太慢
+        x = _FLEET["price"].get(house_key(c.get("endpoint")))
+        if isinstance(x, list) and len(x) >= 3 and x[0] >= 3:
+            (vpf, vses), n = _FLEET["pavg"], float(x[0])
+            v = (float(x[1]) + 2 * vses) / (n + 2)                              # 这家每条通道平均出多少凭证（含失败；样本少往平均靠）
+            est = v / (float(c.get("escrow") or 6) + 1.23)                      # 押金基本都会花完，再加开通道手续费
+            return min(8.0, max(0.02, (est / vpf) ** b))
+    if avg <= 0:
+        return 1.0
+    st, r = fleet_miner_stats(), avg
+    for k, prior in ((endpoint_owner(c.get("endpoint")), 8.0), (c.get("miner"), 16.0)):
+        x = st.get(k) if k else None
+        if isinstance(x, list) and len(x) >= 5 and x[4] > 0:
+            w = min(1.0, 120.0 / x[4])       # 最多顶 120 FLOP 的样本
+            r = (x[3] * w + r * prior) / (x[4] * w + prior)
+    return min(4.0, max(0.02, (r / avg) ** b))
 
 
 def fleet_miner_stats():
@@ -6453,7 +6571,10 @@ def fleet_miner_stats():
     if not fresh:
         cutoff = now() - timedelta(hours=FLEET_WINDOW_H)
         files = sorted(wallets_root().glob("*/settlements.json")) if WORKDIR != BASE_DIR else [SETTLEMENTS]
-        stats = {}
+        stats, house = {}, {}
+        h_cut = now() - timedelta(hours=max(house_cfg()[0], 0))
+        fg = read_cache_json(BASE_DIR / "guard-lists.json", {})      # 12-27：自检认定是我们自己程序的问题：那一家这个时间以前的失败不算
+        fg = fg.get("forget") if isinstance(fg, dict) and isinstance(fg.get("forget"), dict) else {}
         for fp in files:
             rows = _safe_json(fp, [])
             for s in rows if isinstance(rows, list) else []:
@@ -6462,15 +6583,26 @@ def fleet_miner_stats():
                 t = parse_time(s.get("time"))
                 if not t or t < cutoff:
                     continue
-                rec = stats.setdefault(s["miner"], [0, 0, 0.0, 0.0])
+                if fg and not s.get("ok"):
+                    u = fg.get(house_key(s.get("endpoint")))
+                    if isinstance(u, (int, float)) and t.timestamp() < u:
+                        continue
+                if t >= h_cut:
+                    r, k = house_result(s), house_key(s.get("endpoint"))
+                    if r and k:
+                        house.setdefault(k, [0, 0])[0 if r < 0 else 1] += 1      # [坏, 成]
+                rec = stats.setdefault(s["miner"], [0, 0, 0.0, 0.0, 0.0])
                 t1 = parse_time(s.get("started"))
                 if s.get("channel") and t1 and t >= t1:      # 实际产出：占用小时数、做成的凭证（失败的算 0）
                     hv = ((t - t1).total_seconds() / 3600, _int_or((s.get("mt") or {}).get("gn")) * 2e-8 if s.get("ok") else 0.0)
                     own = endpoint_owner(s.get("endpoint"))
-                    for q in (rec, stats.setdefault(own, [0, 0, 0.0, 0.0]) if own else None):
+                    for q in (rec, stats.setdefault(own, [0, 0, 0.0, 0.0, 0.0]) if own else None):
                         if q is not None:
                             q[2], q[3] = round(q[2] + hv[0], 4), round(q[3] + hv[1], 5)
-                if s.get("ok") or s.get("counts_as_spend"):
+                            q[4] = round(q[4] + max(0.0, float(to_dec(s.get("net_spent")) or 0)), 3)      # 12-28：花掉的 FLOP，算“每 FLOP 换多少凭证”
+                if is_dud(s):
+                    rec[1] += 1
+                elif s.get("ok") or s.get("counts_as_spend"):
                     rec[0] += 1
                 elif s.get("channel") and not s.get("payment_unknown"):
                     if (s.get("mt") or {}).get("ab") != "h2" and "other side closed" in str((s.get("mt") or {}).get("error") or ""):
@@ -6478,13 +6610,13 @@ def fleet_miner_stats():
                     rec[1] += 1
                 elif not s.get("channel") and (to_dec(s.get("net_spent")) or Decimal(0)) > Decimal("0.001"):
                     rec[1] += 1   # 12-20：开通道交易上链后被拒（报价被抢 / 容量满），没建成通道但付了手续费，也算失败
-        d = {"at": time.time(), "window_h": FLEET_WINDOW_H, "stats": stats}
+        d = {"at": time.time(), "window_h": FLEET_WINDOW_H, "stats": stats, "house": house}
         if WORKDIR != BASE_DIR:
             try:
                 save_json(path, d)
             except OSError:
                 pass
-    _FLEET["stats"] = d["stats"]
+    _FLEET["stats"], _FLEET["house"] = d["stats"], d.get("house") if isinstance(d.get("house"), dict) else {}
     return _FLEET["stats"]
 
 
@@ -6521,7 +6653,7 @@ def rank_candidates(cands, settlements):
         w = p ** 2 if CUR_SPEND_ALL else p ** 3 / max(float(c.get("escrow") or 1), 0.05)
         if c.get("v_est") is not None:   # 12-21 多轮：按“预计凭证 ÷（托管 + 开通道手续费）”的性价比，再乘成功率²
             cost = float(c.get("fee_est") or 0) + (0.0 if CUR_HIGH_ESCROW[0] else float(c.get("escrow") or 1))
-            w = p ** 2 * c["v_est"] / max(cost, 0.05)
+            w = p ** 2 * c["v_est"] / max(cost, 0.05) * flop_factor(c)
         return w * (RECENT_PENALTY if c.get("miner") in recent else 1.0)
 
     keyed = [(RNG.random() ** (1.0 / max(weight(c), 1e-12)), c) for c in cands]
@@ -8978,6 +9110,37 @@ def kick_dash_push():
         pass
 
 
+def kick_guard():
+    """12-27：自检自修程序（flop_guard.py）没在跑就拉起来。guard-config.json 的 enabled 不是 true = 不用。"""
+    c, prog = read_cache_json(BASE_DIR / "guard-config.json", {}), Path(__file__).resolve().parent / "flop_guard.py"
+    if not isinstance(c, dict) or not c.get("enabled") or not prog.exists():
+        return
+
+    def age(n):
+        try:
+            return time.time() - (BASE_DIR / n).stat().st_mtime
+        except OSError:
+            return 1e9
+    if 0 <= age(".guard-tick") < max(300, _int_or(c.get("every_s"), 600)) + 120 and mtime_or(prog) <= time.time() - age(".guard-tick") or 0 <= age(".guard-kick") < 120:
+        return
+    try:
+        (BASE_DIR / ".guard-kick").touch()
+        os.utime(BASE_DIR / ".guard-kick")
+        env = {k: v for k, v in os.environ.items() if k == "FLOP_PROXY_MAX_SHARE" or not re.search(r"proxy|password|passphrase|keystore|secret|token|mnemonic", k, re.I)}
+        kw = {"creationflags": 0x08000000 | 0x00000200} if IS_WIN else {"start_new_session": True}
+        subprocess.Popen([sys.executable, str(prog), str(BASE_DIR)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         cwd=str(prog.parent), env=env, **kw)
+    except OSError:
+        pass
+
+
+def mtime_or(p, d=0.0):
+    try:
+        return os.path.getmtime(p)
+    except OSError:
+        return d
+
+
 def kick_light_claim():
     """12-23：轻量领水程序（flop_claimer.py）没在跑就拉起来。light-claim-config.json 的 enabled 不是 true = 不用。"""
     c = read_cache_json(BASE_DIR / "light-claim-config.json", {})
@@ -9085,6 +9248,7 @@ def main():
         kick_cli_update()
         kick_dash_push()
         kick_light_claim()
+        kick_guard()
     if args.command in ("run", "status", "discover", "add-source", "reclaim"):
         use_wallet_proxy()  # 这些命令要联网：该钱包所有外网请求都走它在 proxies.txt 里的代理，没有就不运行
     {"init": cmd_init, "run": cmd_run, "status": cmd_status, "discover": cmd_discover,

@@ -76,6 +76,9 @@
   .when { margin-left: auto; font-size: 12.5px; color: var(--t2); }
   .status ul { margin: 0 0 12px; padding: 0; list-style: none; color: var(--t2); }
   .status ul li { padding: 3px 0; } .status ul li b { color: var(--t1); font-weight: 600; margin-right: 8px; }
+  .gd .status { margin-top: 10px; }
+  .gi { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 6px 22px; margin: 2px 0 12px; font-size: 13.5px; }
+  .gi div { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 7px; } .gi svg { flex: none; } .gi span { color: var(--t2); } .gi b { margin-left: auto; font-weight: 600; font-variant-numeric: tabular-nums; } .gi em { flex: 1 0 100%; padding-left: 21px; font-style: normal; font-size: 12.5px; color: var(--t2); }
   /* 大数字 */
   .hero p.num { margin: 2px 0 0; color: var(--t1); font-size: 54px; line-height: 1.1; font-weight: 650; letter-spacing: -.01em; }
   .hero p { margin: 6px 0 0; color: var(--t2); font-size: 13px; }
@@ -384,6 +387,22 @@
   }
 
   // ---------- 整页
+  // ---------- 自检自修（flop_guard.py 的结果）
+  function guardCard(ms) {
+    var q = ms.filter(function (m) { return m.data.guard; }); if (!q.length) return '';
+    var GL = { g: 'green', y: 'yellow', r: 'red' };
+    return '<section class="card gd"><div class="iphd"><h3>自检自修</h3><span>每 10 分钟自己查一次，发现问题自己修</span></div><div class="status">' + q.map(function (m) {
+      var g = m.data.guard, lv = g.stale ? null : g.level, fx = (g.fixes || []).slice().reverse();
+      var ord = { r: 0, y: 1, g: 2 }, it = (g.items || []).slice().sort(function (a, b) { return ord[a.lv] - ord[b.lv]; });
+      return '<details data-k="gd-' + esc(m.name) + '"' + (q.length === 1 ? ' open' : '') + '><summary><b>' + esc(m.name) + '</b><span class="lamp">' + lamp(lv) + (g.stale ? '40 分钟没更新' : lv === 'green' ? '全部正常' : lv === 'yellow' ? '有几项要注意' : '有异常') + '</span>' +
+        '<span class="lamp">24 小时自动修了 ' + n0(g.fix24) + ' 次</span>' + (g.need && g.need.length ? '<span class="lamp">还有 ' + g.need.length + ' 件要查</span>' : '') + '<span class="when">看明细</span></summary>' +
+        '<div class="gi">' + it.map(function (i) { return '<div>' + lamp(GL[i.lv]) + '<span>' + esc(i.n) + '</span><b>' + esc(i.v) + '</b>' + (i.note ? '<em>' + esc(i.note) + '</em>' : '') + '</div>'; }).join('') + '</div>' +
+        (g.need && g.need.length ? '<ul><li><b>自己修不了、要查的</b></li>' + g.need.map(function (x) { return '<li>' + esc(x) + '</li>'; }).join('') + '</ul>' : '') +
+        '<ul><li><b>自动修过的</b>' + (fx.length ? '' : '最近 7 天没有要修的') + '</li>' + fx.map(function (f) { return '<li>' + md(f.t * 1000) + ' ' + hm(f.t * 1000) + '　' + esc(f.what) + '。' + esc(f.why) + '（' + esc(f.res) + '）</li>'; }).join('') + '</ul>' +
+        (g.top && g.top.length ? '<ul><li><b>近 6 小时用得多的矿工家</b>每名额小时出的凭证，全队平均 ' + fd(g.avg == null ? null : g.avg, 2) + '</li>' + g.top.map(function (t) { return '<li>' + esc(t.h) + '　' + fd(t.y, 2) + '（成 ' + t.ok + '，坏 ' + t.bad + '）' + (t.stop ? '　先停用' : '') + '</li>'; }).join('') + '</ul>' : '') + '</details>';
+    }).join('') + '</div></section>';
+  }
+
   function build() {
     var ms = machines(), slots = slotsOf(), h = ''; pend = [];
     if (!ms.length) { SEL = 'all'; ms = machines(); }
@@ -404,6 +423,7 @@
         (m.data.alerts || []).map(function (a) { return '<li><b>提醒</b>' + esc(a) + '</li>'; }).join('') + '</ul></details>';
     }).join('') + '</div></section>';
 
+    h += guardCard(ms);
     h += ipSummary(ms);
 
     // 大数字 + 四块

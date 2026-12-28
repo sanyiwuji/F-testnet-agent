@@ -70,6 +70,7 @@ python3 flop_hourly_report.py agent100 --name PC-B --push http://数据服务地
 | `vhist` | 24 小时内单笔凭证的分布，`edges` 是分档界线 |
 | `ips` | 每个代理 IP 一行，见下面。没开 IP 分工时是空的 |
 | `ab` | 连接保活的对比试验，两组 `h2` 和 `base` 都有数据时网页才显示 |
+| `guard` | 自检自修的结果，没开自检时是 null，网页就不显示那张卡片。`level` 总评，`items` 每一项（`lv` 是 g / y / r），`need` 要查的，`fixes` 最近修过的，`top` 用得多的矿工家 |
 | `text` | 文字版汇报 |
 
 `series` 每小时一个数：`ok` 成功、`ch` 开了通道、`spent` 花费、`waste` 失败花掉的、`v` 凭证、`claims` 领水成功、`amt` 领到的 FLOP、`asks` 领水请求。

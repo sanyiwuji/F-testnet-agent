@@ -139,6 +139,7 @@ kill $(cat loop_runner.pid)                              # macOS / Linux
 
 ```powershell
 Stop-Process -Id (Get-Content .\loop_runner.pid)         # Windows
+Remove-Item .\loop_runner.pid                            # 打开了自检的必须删，否则 20 分钟后会被它重新拉起来
 ```
 
 这样只停调度，正在跑的推理会自己收尾，最长约一个多小时。
@@ -153,6 +154,7 @@ Stop-Process -Id (Get-Content .\loop_runner.pid)         # Windows
 | 某个钱包 | `python3 flop_agent.py status --wallet w001` |
 | 某个钱包可以回收的托管 | `python3 flop_agent.py reclaim --dry-run --wallet w001`（平时会自动回收） |
 | 轻量领水程序（打开后才有） | `python3 flop_claimer.py --stats`，日志是 `agent100/light-claim.log` |
+| 自检结果（打开后才有） | `python3 flop_guard.py agent100 --dry` 现在查一次，只看不修；修过什么看 `agent100/guard-log.jsonl` |
 | 总日志 | `run-all-100.log` |
 | 某个钱包的日志 | `agent100/wallets/w001/run.log` |
 
@@ -169,6 +171,9 @@ Stop-Process -Id (Get-Content .\loop_runner.pid)         # Windows
 | `fast_share`、`fast_until`、`fast_escrow` | 优先找高速矿工开大单，`1.0` 是全部、`0.5` 是随机一半。单次押金最多放宽到 `fast_escrow`，不超过余额的三分之一。余额够的话建议写 `1.0`：实测每个名额每小时的凭证是小单的 3 倍。到 `fast_until` 自动停，日期自己改 |
 | `grow_wallets`、`grow_escrow`、`grow_min`、`grow_big_min`、`grow_until` | 小钱包养大：让余额 10–15 的钱包也能开大单。默认关，还在观察。养号的完整做法和每一项的意思见 [docs/growing.md](docs/growing.md) |
 | `long_share`、`long_until` | 让一部分推理优先走长通道：单条时间更长，占名额更久。24 小时对比下来，每个名额每小时的凭证比短通道少，不建议开 |
+| `house_h`、`house_min`、`house_rate` | 差矿工先停用（默认开）：最近 `house_h` 小时（默认 6）里，同一家坏了 `house_min` 次以上（默认 2）、占比到 `house_rate`（默认 0.5），先不选它，过后自动恢复。`"house_h": 0` 是关。打开自检后改用自检的名单 |
+| `flop_weight` | 挑矿工时多看重“每 FLOP 换多少凭证”。默认 1，`0` 是不看，FLOP 不够花时可以写 `2` |
+| `open_fail_fast` | 通道开好后矿工没接上，重试约 70 秒就退出，押金到期自动退（默认开）。写 `false` 是恢复成一直等 |
 | `first_chars` | 第一轮发多长的文本（字符）。网络慢的电脑调小一点，第一轮更不容易超时 |
 | `max_turns` | 一次推理最多做几轮，默认 45。矿工每轮都要登记一笔上链，轮数太多来不及登记完，整条通道就白做。不建议调高 |
 | `settle_share` | 让一部分推理在结算前先等矿工把每一轮的记录登记上链，矿工没结算就反复请它结算。**不建议开**：有些好矿工等到结算时才一次登记完，脚本会误以为它跟不上，中途停下来等，凭证反而少很多 |
@@ -181,6 +186,10 @@ Stop-Process -Id (Get-Content .\loop_runner.pid)         # Windows
 
 - 还在窗口里、花够了的钱包最先领，越快过线越靠前；还没花够的，推理名额也优先给它们，先做一笔小单。
 - 过线的钱包只留 8 个轮流试。有两个能排进队伍，就当官方恢复了，自动全部放开；以后又连续不行，再自动收回来。
+
+**`agent100/guard-config.json`：自检自修（建议打开）**
+
+照抄 `config-examples/guard-config.json`。打开后，`flop_guard.py` 每 10 分钟按标准查一次，发现问题自己修：配置写坏了换回来，新脚本出错换回上一版，调度意外退出就重启，差矿工先停用，小费跟不上就抬一点。修不了的记下来等人查。它不碰钱包和代理，不转 FLOP，不结束进程。标准线怎么定、每一项怎么修，见 [docs/self-check.md](docs/self-check.md)。
 
 **`agent100/ip-plan-config.json`：几个钱包共用一个代理 IP 时的分工**
 
@@ -203,6 +212,8 @@ Stop-Process -Id (Get-Content .\loop_runner.pid)         # Windows
 | CLI 太旧、`Unsupported runtime` | 链升级了。运行 `python3 cli-upgrade/cli_autoupdate.py --check` 看官方有没有出支持的版本：有就去掉 `--check` 再跑一次，没有就等，脚本每 10 分钟会自己再查 |
 | 没有代理清单、没有代理 | 回到第 4 步检查 `agent100/proxies.txt` |
 | 推理总在 50 秒左右断开 | 代理会掐断空闲连接。在 `agent100/mt-overrides.json` 里写 `{"h2_share": 1.0, "h2_ping_s": 15}`，下一次推理生效；删掉就恢复 |
+| 汇报里自检写着“还要查” | 它自己修不了的。看 `agent100/guard-state.json` 里的 `need`，再查对应的日志。见 [docs/self-check.md](docs/self-check.md) |
+| 停掉的调度程序自己又跑起来了 | 自检把它当成意外退出，重新拉起了。按第 7 步停 |
 | 显示“停领” | 开了 IP 分工，这个钱包在给同 IP 的主力让位，正常 |
 
 ## 做完后告诉用户
