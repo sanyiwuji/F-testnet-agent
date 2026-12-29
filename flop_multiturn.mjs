@@ -764,12 +764,48 @@ export async function marketTip(api, a, stats) {
   return tipPrice(j, Date.now(), a);
 }
 const nap = ms => new Promise(r => setTimeout(r, ms).unref?.());
+/** 12-28 交易池满（官方节点上限 8,192 笔）时，有的官方节点会先收下、广播出去再说，有的直接拒收（1016）。长连接固定连着一个节点，碰上后一种，SDK 只报“不确定”，
+ *  我们却干等到过期。这里经官方 HTTPS 入口（每次随机分到一个节点，照样走这个钱包自己的代理）把同一笔再交一次：字节一样、序号一样，不会重复扣钱。
+ *  返回停下的原因；拒收的原因和重交次数记在 stats 里。 */
+const RAW_FETCH = globalThis.fetch;
+export async function httpSubmit(hex, url = "https://testnet.flop.network/", f = RAW_FETCH) {
+  const r = await f(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "author_submitExtrinsic", params: [hex] }), signal: AbortSignal.timeout(12_000) });
+  const j = await r.json();
+  if (j.error) throw new Error(`${j.error.code}: ${j.error.message}${j.error.data ? ": " + String(j.error.data).slice(0, 100) : ""}`);
+  return j.result;
+}
+export async function resend(tx, stats, live, o = {}) {
+  const hex = tx.toHex(), put = o.submit ?? httpSubmit, why = e => String(e?.message ?? e).replace(/\s+/g, " ").slice(0, 140);
+  let inn = 0;
+  stats.open_resent = 0;
+  for (let k = 0; live() && k < (o.max ?? 40) && inn < 3; k++) {
+    if (k) await nap((inn ? o.in_ms ?? 5_000 : o.every_ms ?? 1_000) + Math.random() * (o.jitter_ms ?? 700));
+    if (!live()) break;
+    try { await put(hex); stats.open_resent++; inn++; stats.open_in = stats.open_in ?? k + 1; }
+    catch (e) {
+      const m = why(e);
+      stats.open_resent++;
+      if (/already imported|^1013/i.test(m)) { inn++; stats.open_in = stats.open_in ?? k + 1; continue; }        // 已经在池子里：隔几秒再看一次还在不在，看两次就够
+      stats.open_no = m;
+      if (/banned|^1012/i.test(m)) return "banned";                                                              // 这个节点收过、广播过，又被挤出来了：不用再交
+      if (/^1010/i.test(m)) return "invalid";                                                                    // 过期了、或序号已经用掉：再交也没用，等链上自查下结论
+    }
+  }
+  return inn ? "in" : "end";
+}
 /** 12-24 开通道自查：有时通道已经开成了，但“已进块”的通知没送到（代理断过线、节点忙），官方程序干等 2 分钟就放弃，通道白开。
  *  这里提交 10 秒后每 6 秒到链上（已确认的区块）看一眼：通道在 = 开成了，按正常成功接着做；
  *  账户序号已经用掉、通道却不在 = 被链上拒绝；有效期过了还没进块 = 作废，没花钱。通知先到就用通知的。只读链上状态，每次几百字节。 */
 export async function raceOpen(api, tx, main, want, stats, o = {}) {
-  const m = main.then(r => ({ r }), e => ({ e })), t0 = Date.now(), hex = x => x?.toHex?.().toLowerCase();
+  const t0 = Date.now(), hex = x => x?.toHex?.().toLowerCase();
   let over = false;
+  const m = main.then(r => ({ r }), e => {
+    if (e?.code === "TRANSACTION_UNCONFIRMED") {
+      stats.open_why = `${e.status}: ${String(e.cause?.message ?? e.cause ?? "").replace(/\s+/g, " ").slice(0, 140)}`; stats.open_why_s = Math.round((Date.now() - t0) / 1000);
+      if (o.resend !== false && tx.isSigned && e.status === "SubmissionError") resend(tx, stats, () => !over, o).then(v => { stats.open_end = v; }, () => {});
+    }
+    return { e };
+  });
   const look = (async () => {
     await nap(o.first_ms ?? 10_000);
     while (!over && Date.now() - t0 < (o.max_ms ?? 210_000)) {

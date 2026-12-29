@@ -39,7 +39,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 IS_WIN = os.name == "nt"
-VERSION = 5
+VERSION = 6
 H = 3600.0
 SHARED_SUFFIX = ("sslip.io", "nip.io", "duckdns.org", "ts.net", "trycloudflare.com", "ngrok.io", "ngrok-free.app", "ngrok.app", "dedyn.io",
                  "ddns.net", "github.io", "gradio.live", "runpod.net", "vast.ai")
@@ -47,7 +47,7 @@ CODE = ("flop_agent.py", "flop_multiturn.mjs", "flop_claimer.py")
 CONF = ("mt-overrides.json", "ip-plan-config.json", "light-claim-config.json", "session-slots.txt", "guard-config.json", "dash-push.json")
 # 标准线：[正常线, 异常线]。voucher = 每个名额每小时的凭证；claims = 3 小时领水次数，不写就按钱包数估。
 # 每台电脑的钱包和余额不一样，跑几天后用 --baseline 算出自己的，写进 guard-config.json 的 lines
-LINES = {"voucher": [0.25, 0.12], "ok_rate": [0.65, 0.55], "waste": [0.35, 0.45], "inblock": [0.88, 0.75], "slots": [0.88, 0.70], "claims": None, "vpf": [0.025, 0.015]}
+LINES = {"voucher": [0.25, 0.12], "ok_rate": [0.65, 0.55], "waste": [0.35, 0.45], "inblock": [0.70, 0.50], "slots": [0.88, 0.70], "claims": None, "vpf": [0.025, 0.015]}
 
 
 # ---------------------------------------------------------------- 小工具
@@ -647,7 +647,8 @@ class Guard:
         self.item("claims", "领水（3 小时）", f"{F.claims} 次", low(F.claims, cl))
         lc = jload(self.base / "light-claim-config.json", {}) or {}
         if isinstance(lc, dict) and lc.get("enabled"):
-            a = self.now - num((jload(self.base / "light-claim.json", {}) or {}).get("at"))
+            st = jload(self.base / "light-claim.json", {}) or {}
+            a = self.now - max(num(st.get("at")), num(st.get("end")))      # 每 6 小时自己重启一次：正常停下时 at 是 0，从 end 算起
             if self.item("claimer", "领水程序", "在跑" if a < 900 else f"{a / 60:.0f} 分钟没动静", "r" if a > 2700 else "y" if a > 900 else "g") == "r" and rs["alive"]:
                 self.need.append("领水程序停了 45 分钟，主脚本也没把它拉起来，要查")
         idle = self.mem["idle"] >= 2 and rs["alive"] is not False and not rs.get("nopid")

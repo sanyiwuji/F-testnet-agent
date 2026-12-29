@@ -372,7 +372,7 @@ def sign(ws):
         elif p and p.get("nonce"):                               # 主脚本手上有没结果的 nonce：接着用它，不另起一个
             w["pend"], w["paid"] = str(p["nonce"]), bool(p.get("maybe_paid"))
         n0 = int(fa.next_nonce(cl))
-        w["nonces"] = ([w["pend"]] if w["pend"] else []) + [str(n0 + i) for i in range(3)]
+        w["nonces"] = ([w["pend"]] if w["pend"] else []) + [str(n0 + i) for i in range(NONCES)]
         req.append({"name": w["name"], "dir": w["dir"], "nonces": w["nonces"]})
     env = {k: v for k, v in os.environ.items() if not re.search(r"proxy|password|passphrase|keystore|secret|token|mnemonic|NODE_OPTIONS", k, re.I)}
     kw = {"creationflags": 0x08000000} if fa.IS_WIN else {}
@@ -395,6 +395,52 @@ def sign(ws):
     return ok
 
 
+BAD_502 = 2                # 同一个 nonce 连着几次 502 就换新的
+DEAD_502 = 3               # 排队回执连着查到几次 502 就算票死了（12-28 跟踪 86 张：变成 502 的再没好过；能到账的 5 分钟内就到账）
+NONCES = 8                 # 一次签几个备用 nonce：一张票只有一两成能到账，死了要能马上换下一个
+KNOCK_PER_IP = 2           # 同一个代理 IP 最多几个钱包同时敲门（排上队、只查结果的不算）
+STREAK = {}                # 钱包 → [旧 nonce 已经连着几次 502, 第一次的时间]：启动时从日志读，重启不用从头数
+
+
+def load_streaks(hours=48):
+    """放行很难得（每个钱包一小时才一次左右），早就连着 502 的不再浪费一次去问。"""
+    STREAK.clear()
+    t0 = time.time() - hours * 3600
+    for f in (Path(str(LOGF) + ".1"), LOGF):
+        try:
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if '"fwd"' not in line and '"renonce"' not in line and '"paid"' not in line:
+                        continue
+                    try:
+                        d = json.loads(line)
+                    except ValueError:
+                        continue
+                    n, ev = d.get("w"), d.get("ev")
+                    if not n:
+                        continue
+                    if ev == "fwd" and d.get("st") == 502 and d.get("old"):
+                        t = fa.parse_time(d.get("t"))
+                        if t and t.timestamp() >= t0:
+                            STREAK.setdefault(n, [0, t.timestamp()])[0] += 1
+                    elif ev == "fwd" and d.get("st") == 429:
+                        pass                                      # 限流的网页，说明不了这个 nonce 的好坏
+                    elif ev in ("fwd", "renonce") or (ev == "end" and d.get("how") == "paid"):
+                        STREAK.pop(n, None)
+        except OSError:
+            continue
+
+
+def streak_of(w):
+    x = STREAK.pop(w["name"], None)
+    if not x or not w.get("pend") or w.get("rc"):
+        return 0
+    try:
+        return x[0] if int(w["pend"]) / 1000 < x[1] else 0        # nonce 就是它的生成时间：晚于第一次 502 的，是另一个新 nonce
+    except ValueError:
+        return 0
+
+
 # ---------------------------------------------------------------- 一个钱包
 class Claim(threading.Thread):
     def __init__(self, w):
@@ -402,7 +448,9 @@ class Claim(threading.Thread):
         self.w, self.link, self.i = w, Link(w["url"]), 0
         self.next_at = time.time() + HOLD_NEW_S + random.uniform(0, 25)   # 先等主脚本手上可能还在发的那次结束
         self.receipt, self.qat, self.done, self.tries, self.fwd, self.maybe = None, None, None, 0, 0, w["paid"]
-        self.cf429 = self.neterr = self.sterr = 0
+        self.cf429 = self.neterr = self.sterr = self.n502 = self.p502 = 0
+        self.tk = None                                            # 这张票是什么时候排上的
+        self.stuck = streak_of(w)
         self.t0, self.quit = time.time(), threading.Event()
         if w.get("rc"):
             self.receipt, self.qat, self.maybe, self.next_at = w["rc"]["rc"], w["rc"]["q"], True, time.time() + random.uniform(0, 5)
@@ -430,8 +478,23 @@ class Claim(threading.Thread):
             old=bool(self.w["pend"]) and self.nonce == self.w["pend"] and not self.qat, **kw)      # old = 以前那次就到账了，这次才查到
         self.link.close()
 
+    def renonce(self, rec):
+        """作废现在这个 nonce，换下一个重新排。"""
+        self.put({"result": "refused", **rec, "code": "NONCE_STUCK", "reason": "nonce_502", "message": "这个编号水龙头一直回 502，换新编号重新排"}, True)
+        log("renonce", w=self.w["name"], old=bool(self.w["pend"]) and self.nonce == self.w["pend"], n=self.n502)
+        CNT["renonce"] += 1
+        self.n502, self.maybe, self.qat = 0, False, None
+        if self.i + 1 < len(self.w["nonces"]):
+            self.i += 1
+        else:
+            self.finish("nonce_used_up")                          # 备用的用完了：放下，下次选中时重新签
+
     def run(self):
-        while not STOP.is_set() and not self.quit.is_set() and not self.done:
+        if self.stuck and not self.receipt:
+            self.n502 = self.stuck
+            if self.n502 >= BAD_502 and self.i + 1 < len(self.w["nonces"]):
+                self.renonce({})
+        while not STOP.is_set() and not self.done and (self.receipt or not self.quit.is_set()):      # 让位的时候刚好排上了：接着等结果
             t = time.time()
             if self.receipt:
                 if t >= self.next_at:
@@ -491,18 +554,20 @@ class Claim(threading.Thread):
             if self.w["far"] and WIN and (st == 202 or reason == "indexer_unavailable"):
                 WIN.far(self.w["name"], st == 202)
             log("fwd", w=self.w["name"], st=st, r=reason, k=self.w["rank"], left=self.w["left"], age=self.w["age"], sp=self.w["sp"], first=self.w["first"], old=bool(self.w["pend"]) and self.nonce == self.w["pend"], ms=round((time.time() - self.sent) * 1000))
+        if not polling and st != 502 and st != 429:
+            self.n502 = 0
         if st == 202:
             rc = j.get("receipt")
             if j.get("status") == "pending" and isinstance(rc, str) and re.fullmatch(r"0x[0-9a-f]{32}", rc):
-                self.sterr = 0                                    # 查得到 = 还在队里；之前零星的 502 不累加（12-24：队伍长时等 20 分钟以上，累加会误判成票丢了）
+                self.sterr = self.p502 = 0                        # 查得到 = 还在队里；之前零星的 502 不累加（12-24：队伍长时等 20 分钟以上，累加会误判成票丢了）
                 if self.receipt != rc:
-                    self.receipt, self.maybe = rc, True
+                    self.receipt, self.maybe, self.tk = rc, True, time.time()
                     if self.qat is None:
                         self.qat = time.time()
                         CNT["queued"] += 1
                         log("queued", w=self.w["name"], tries=self.tries, fwd=self.fwd, waiting=GATE["waiting"])
                         self.put({"result": "unknown", "detail": "已经排进队伍，等结果"}, False)
-                return wait(4, 3)
+                return wait(20, 8)                                # 官方让等 30 秒再查，别查太勤
             raise ValueError("回执格式不对")
         if st == 200 and j.get("success") is True and isinstance(j.get("amount"), int) and j["amount"] > 0 and re.fullmatch(r"0x[0-9a-fA-F]{64}", str(j.get("txHash"))):
             fin = j.get("status") == "finalized"
@@ -522,6 +587,15 @@ class Claim(threading.Thread):
                 self.put({"result": "refused", "code": "FAUCET_REFUSED", "reason": reason, "message": str(j.get("error"))[:200]}, True)
                 return self.finish("transfer_failed")
             self.sterr += 1
+            if st == 502 and time.time() - GATE["at"] < 20:       # 水龙头别的接口是好的，只有这张回执查不了
+                self.p502 += 1
+                if self.p502 >= DEAD_502:
+                    CNT["dead"] += 1
+                    log("dead", w=self.w["name"], s=round(time.time() - (self.tk or self.qat or time.time())), n=self.nonce[-6:])
+                    self.receipt, self.sterr, self.p502 = None, 0, 0
+                    self.renonce({"status": 502})
+                    return wait(3, 12)
+                return wait(20, 8)
             if self.sterr >= (12 if st < 500 else 90):            # 回执查不到了（5xx 是官方接口一时忙，多等一会儿）：回到原来的 nonce 重发，水龙头会认得它
                 self.receipt, self.sterr = None, 0
             return wait(10, 5)
@@ -555,6 +629,13 @@ class Claim(threading.Thread):
             if not self.w["first"]:
                 SKIP[self.w["name"]] = (fa.parse_time(nxt) or fa.now()).timestamp()
             return self.finish("limited", reason=reason, until=nxt, sp=self.w["sp"])
+        if st == 502 and not polling:
+            # 12-26：排队中断后留下的旧 nonce，水龙头会一直回 502，再问多少次都不会好（实测 124 个里 118 个再没好过），钱包就一直领不到水。
+            # 连着两次就作废它、换下一个 nonce 重新排。万一旧的其实到账了，水龙头会按上次到账重新算花费，不会重复付款。
+            self.n502 += 1
+            if self.n502 >= BAD_502:
+                self.renonce(rec)
+                return wait(30, 10)
         if st >= 500 or st == 408:
             self.maybe = True
             return wait(60, 20)
@@ -623,6 +704,19 @@ def load_receipts():
                 RESUME[n] = x
 
 
+def crowd(live):
+    """票死了会回来接着敲门，同一个 IP 上可能挤了好几个：留能领得多的，别的先让位，下次再选。"""
+    by = collections.defaultdict(list)
+    for c in list(live.values()):
+        if not c.done and not c.receipt and not c.quit.is_set():
+            by[c.w["key"]].append(c)
+    for L in by.values():
+        L.sort(key=lambda c: (c.w["rank"] != R_WIN if WIN and WIN.limit else 0, -(c.w["e"] or 0)))
+        for c in L[KNOCK_PER_IP:]:
+            c.quit.set()
+            CNT["yield"] += 1
+
+
 SPARE = []                                                        # 没有钱包在领的时候，借谁的代理看队伍
 
 
@@ -664,7 +758,8 @@ def main():
         return
     t0, live, tsel, tsave = time.time(), {}, 0.0, 0.0
     load_receipts()
-    log("start", max=cfg.get("max"), pid=os.getpid(), resume=len(RESUME))
+    load_streaks()
+    log("start", max=cfg.get("max"), pid=os.getpid(), resume=len(RESUME), stuck=sum(x[0] >= BAD_502 for x in STREAK.values()))
     threading.Thread(target=watch, args=(live,), daemon=True).start()
     seen_chain, pool = None, []
 
@@ -720,6 +815,7 @@ def main():
                 WIN.save()
             if time.time() - tsave > 20:
                 tsave = time.time()
+                crowd(live)
                 beat()
             time.sleep(1)
     except KeyboardInterrupt:
