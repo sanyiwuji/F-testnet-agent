@@ -1,0 +1,6 @@
+{
+  "enabled": true,
+  "big": 20,
+  "grow_share": 0.2,
+  "idle_s": 3600
+}

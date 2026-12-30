@@ -47,6 +47,8 @@ STOP = threading.Event()
 LOG_LOCK = threading.Lock()
 GATE = {"open": False, "at": 0.0, "waiting": None, "opens": 0}
 CNT = collections.Counter()
+LINE = collections.deque(maxlen=4000)                             # 每次新建连接用了多久（秒），没连上 = None：看线路堵不堵
+AUTO = {"cap": 0, "up": 0.0, "hold": 0.0, "log": 0.0}             # 自动调的“同时敲门数”
 STATUS_NAMES = ("included", "finalized")
 
 
@@ -100,6 +102,14 @@ class Link:
             CNT["conn"] += 1
             CNT["bytes"] += 5800                                     # 新建一次加密连接的开销（实测约 5.5 KB）
         try:
+            if fresh:
+                t = time.time()
+                try:
+                    self.c.connect()
+                except (OSError, http.client.HTTPException):
+                    LINE.append((time.time(), None))
+                    raise
+                LINE.append((time.time(), time.time() - t))
             self.c.request(method, path, body=body, headers={"User-Agent": UA, "Accept": "application/json", "Accept-Encoding": "gzip", **(headers or {})})
             r = self.c.getresponse()
             raw = r.read(65536)
@@ -228,14 +238,32 @@ def retry_after(h, dflt):
 
 
 # ---------------------------------------------------------------- 选钱包
+CAP = {"v": 100.0}                                                # 官方每个钱包 24 小时最多领多少：跟着 /limits 走，记在 claim-rules.json
+
+
+def set_cap(v):
+    """官方改了上限就记下来。提高了：以前因为“领满”在等的钱包马上可以再领（fa.cap_lifted 看 since）。"""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not 10 <= v <= 1e7 or float(v) == CAP["v"]:
+        return False
+    old, CAP["v"] = CAP["v"], float(v)
+    try:
+        fa.save_json(BASE / "claim-rules.json", {"cap": CAP["v"], "old": old, "since": time.time() if CAP["v"] > old else 0, "at": fa.iso(fa.now())})
+    except OSError as e:
+        log("cap_fail", why=str(e)[:80])
+    if CAP["v"] > old:
+        SKIP.clear()
+    log("cap", old=old, new=CAP["v"])
+    return True
+
+
 def expected(claims, st):
-    """这个钱包现在去领大约能领多少：上次领水后花掉托管的 2 倍，最少 10，最多 100；没领过的 5。"""
+    """这个钱包现在去领大约能领多少：上次领水后花掉托管的 2 倍，最少 10，最多到官方的 24 小时上限（12-30 从 100 提到 10,000）；没领过的 5。"""
     lt = fa.parse_time((claims.get("last_success") or {}).get("time"))
     if not lt:
         return 5.0, 0.0
     sp = sum(float(fa.to_dec(s.get("escrow")) or 0) for s in st if isinstance(s, dict)
              and (s.get("ok") or s.get("channel_state") == "settled") and (fa.parse_time(s.get("time")) or lt) > lt and not fa.opened_before(s, lt))
-    return min(100.0, max(10.0, 2 * sp)), sp
+    return min(CAP["v"], max(10.0, 2 * sp)), sp
 
 
 _CACHE = {}
@@ -304,8 +332,8 @@ def candidates(cfg, taken=(), ips=()):
         host = str(val["show"]).rsplit(":", 1)[0]
         ip = host if re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", host) else None
         nb = fa.parse_time(cl.get("next_claim_after"))
-        if nb and t < nb and cl.get("next_claim_reason") not in ("faucet_busy", "request_not_sent", None):
-            continue                                             # 水龙头说了要等到什么时候（比如当天 100 FLOP 领满）
+        if nb and t < nb and cl.get("next_claim_reason") not in ("faucet_busy", "request_not_sent", None) and not fa.cap_lifted(cl):
+            continue                                             # 水龙头说了要等到什么时候（比如 24 小时领满了；官方提高上限以后不用等）
         if SKIP.get(n, 0) > time.time():
             continue
         if first and fa.ip_claim_block(ip, n)[0]:                # 每个 IP 每天 3 次只挡第一次领水（续领 12-11 以后没有因为 IP 被拒过）
@@ -338,12 +366,13 @@ def candidates(cfg, taken=(), ips=()):
     else:
         out.sort(key=lambda w: -w["e"])
     out.sort(key=lambda w: w["rc"] is None)                      # 手上有排队回执的最先接上
-    seen, now_, wait, probes = set(ips), [], [], PROBE_N - int(cfg.get("_probing") or 0)
+    seen, now_, wait, probes = collections.Counter(ips), [], [], PROBE_N - int(cfg.get("_probing") or 0)
+    per = 1 if lim else max(1, min(KNOCK_PER_IP, fa._int_or(cfg.get("per_ip"), 1)))      # 每个 IP 同时几个敲门：默认 1，配置写 "per_ip": 2 可以两个；第二个只给续领（首领每个 IP 每天只有 3 次）
     for w in out:
         if w["rc"]:                                              # 只是查结果，不占这个 IP
             now_.append(w)
             continue
-        if w["key"] in seen:
+        if seen[w["key"]] >= (1 if w["first"] else per):
             if lim and w["rank"] == R_WIN:                       # 没有窗口限制时按金额排，先占到 IP 的那个领完再换；这时还让位，两个会来回顶、谁都领不到
                 wait.append(w)
             continue
@@ -351,7 +380,7 @@ def candidates(cfg, taken=(), ips=()):
             if probes <= 0 or not w["far"]:
                 continue
             probes -= 1
-        seen.add(w["key"])
+        seen[w["key"]] += 1
         now_.append(w)
     return now_, [w["name"] for w in out], wait
 
@@ -660,7 +689,9 @@ def watch(live):
                     continue
                 link, since, fails = Link(random.choice(ws)["url"]), t, 0
             st, _, txt = link.call("GET", "/limits", timeout=10)
-            q = (((json.loads(txt).get("faucet") or {}).get("agent") or {}).get("queue") or {}) if st == 200 else {}
+            ag = ((json.loads(txt).get("faucet") or {}).get("agent") or {}) if st == 200 else {}
+            q = ag.get("queue") or {}
+            set_cap(ag.get("rolling24HourCapFlop"))
             if "accepting" not in q:
                 raise ValueError("没有队伍信息")
             o = q["accepting"] is True and int(q.get("waiting") or 0) < int(q.get("capacity") or 1e9)
@@ -704,6 +735,67 @@ def load_receipts():
                 RESUME[n] = x
 
 
+def line_state(t, win=90):
+    """最近 win 秒新建连接：(次数, 中位用时, 没连上或超过 6 秒的占比)。"""
+    L = [x for x in list(LINE) if t - x[0] <= win]
+    ok = sorted(x[1] for x in L if x[1] is not None)
+    return len(L), (ok[len(ok) // 2] if ok else None), (sum(x[1] is None or x[1] > 6 for x in L) / len(L) if L else 0.0)
+
+
+def tune(cfg, live, t):
+    """12-30：同时敲门数按线路状况自动调（light-claim-config.json 写 "live_auto": [最少, 最多]；没写就用固定的 live）。
+    建连接变慢或连不上变多：马上减四分之一，5 分钟内不再加，多出来的（没排上队的、能领得少的）先停；最近 5 分钟都顺（官方关门时不敲门、没有样本，所以看长一点）：每 3 分钟最多加 10 个。返回现在的上限。"""
+    lo, hi = (int(x) for x in cfg["live_auto"])
+    slow, good = float(cfg.get("line_slow") or 2.5), float(cfg.get("line_good") or 1.8)
+    if not AUTO["cap"]:
+        AUTO["cap"] = min(hi, max(lo, int((fa._safe_json(STATE, {}) or {}).get("cap") or cfg.get("live") or lo)))
+    n, med, bad = line_state(t)
+    if n >= 12 and (bad > 0.15 or (med or 99) > slow):
+        if t >= AUTO["hold"] - 180:                               # 减过以后先看 2 分钟，还慢才再减
+            AUTO.update(cap=max(lo, int(min(AUTO["cap"], max(len(live), lo)) * 0.75)), hold=t + 300)
+            log("line", n=n, med=round(med or -1, 2), bad=round(bad, 2), cap=AUTO["cap"], live=len(live), act="down")
+    else:
+        n, med, bad = line_state(t, 300)
+        if n >= 20 and bad < 0.05 and med < good and t >= AUTO["hold"] and t - AUTO["up"] >= 175 and AUTO["cap"] < hi and len(live) >= AUTO["cap"] - 5:
+            AUTO.update(cap=min(hi, AUTO["cap"] + 10), up=t)
+            log("line", n=n, med=round(med, 2), bad=round(bad, 2), cap=AUTO["cap"], live=len(live), act="up")
+    if t - AUTO["log"] > 600:
+        AUTO["log"] = t
+        n, med, bad = line_state(t, 600)
+        log("line", n=n, med=round(med or -1, 2), bad=round(bad, 2), cap=AUTO["cap"], live=len(live))
+    over = len(live) - AUTO["cap"]
+    if over > 0:
+        L = sorted((c for c in list(live.values()) if not c.receipt and not c.done and not c.quit.is_set()), key=lambda c: (c.w["rank"] != R_WIN if WIN and WIN.limit else 0, -(c.w["e"] or 0)))
+        for c in L[max(0, len(L) - over):]:
+            c.quit.set()
+            CNT["line_quit"] += 1
+    return AUTO["cap"]
+
+
+def live_cap(cfg):
+    """同时最多几个敲门：自动调的优先，没有就用固定的 live。"""
+    return AUTO["cap"] if cfg.get("live_auto") and AUTO["cap"] else int(cfg.get("live") or 0)
+
+
+def pick_live(a, cfg, n_live):
+    """这一轮让哪些钱包开始敲门。light-claim-config.json 的 live = 同时最多几个（0 或没写 = 只受 max 限制，和以前一样）。
+    12-29：几台电脑共用一条宽带时，每敲几次门就要新建一条连接，几百个一起敲会把线路占满、推理跟着变慢。
+    位置不够时八成给能领得多的（a 已经按先后排好），两成给等得最久的和还没领过第一次水的；手上有排队回执的照样接上。名单 pool 不变，别的钱包不会回到主脚本去领。"""
+    room = int(cfg.get("max") or 25) - n_live
+    cap = live_cap(cfg)
+    if cap <= 0:
+        return a[:max(0, room)]
+    room = max(0, min(room, cap - n_live))
+    rc, rest = [w for w in a if w["rc"]], [w for w in a if not w["rc"]]
+    if len(rc) >= room or len(rest) <= room - len(rc):
+        return rc + rest[:max(0, room - len(rc))]
+    room -= len(rc)
+    old = room // 5
+    top, left = rest[:room - old], rest[room - old:]
+    fresh = random.sample([w for w in left if w["first"]], min(old // 2, sum(bool(w["first"]) for w in left)))       # 其中一半给还没领过第一次水的，不然它们永远排不上
+    return rc + top + fresh + sorted((w for w in left if not w["first"]), key=lambda w: -(w["age"] or 0))[:old - len(fresh)]
+
+
 def crowd(live):
     """票死了会回来接着敲门，同一个 IP 上可能挤了好几个：留能领得多的，别的先让位，下次再选。"""
     by = collections.defaultdict(list)
@@ -741,6 +833,7 @@ def main():
         return
     if "--dry" in sys.argv:
         t = time.time()
+        CAP["v"] = fa.claim_cap()
         a, b, c = candidates(cfg or {})
         print("链高", WIN.head(), "有限制" if WIN.limit else "没有限制", "窗口里", len(WIN.inwin), "其中还欠花费", sum(x["need"] for x in WIN.inwin.values()),
               "先后分布", dict(collections.Counter(w["rank"] for w in a)), "窗口里但同 IP 有别的", len(c))
@@ -756,7 +849,8 @@ def main():
     if not fa._try_lock(lock):
         print("已经有一个在跑")
         return
-    t0, live, tsel, tsave = time.time(), {}, 0.0, 0.0
+    t0, live, tsel, tsave, ttune = time.time(), {}, 0.0, 0.0, 0.0
+    CAP["v"] = fa.claim_cap()
     load_receipts()
     load_streaks()
     log("start", max=cfg.get("max"), pid=os.getpid(), resume=len(RESUME), stuck=sum(x[0] >= BAD_502 for x in STREAK.values()))
@@ -770,7 +864,7 @@ def main():
         except OSError:
             pass
         fa.save_json(STATE, {"at": time.time(), "wallets": sorted(set(live) | set(pool) | set(extra)), "live": len(live), "pid": os.getpid(), "since": t0,
-                             "gate": dict(GATE), "ver": 6, "queued": sum(bool(c.receipt) for c in list(live.values())), "count": dict(CNT)})
+                             "gate": dict(GATE), "ver": 7, "cap": AUTO["cap"], "queued": sum(bool(c.receipt) for c in list(live.values())), "count": dict(CNT)})
     try:
         while time.time() - t0 < MAX_RUN_S:
             cfg = config()
@@ -778,13 +872,21 @@ def main():
                 break
             for n in [n for n, c in live.items() if c.done]:
                 live.pop(n)
+            if cfg.get("live_auto") and time.time() - ttune > 60:
+                ttune, was = time.time(), AUTO["cap"]
+                try:
+                    if tune(cfg, live, ttune) > was > 0:          # 放宽了：不用等下一轮，马上补人
+                        tsel = 0.0
+                except (TypeError, ValueError, KeyError) as e:    # 配置写错：当没开
+                    AUTO["cap"] = 0
+                    log("tune_fail", why=repr(e)[:120])
             if WIN.again:                                         # 限制刚解除 / 刚出现：马上重选；多余的过线钱包先撤下
                 WIN.again, tsel = False, 0.0
                 if WIN.limit:
                     for c in [c for c in live.values() if c.w["rank"] == R_FAR and not c.receipt][PROBE_N:]:
                         c.quit.set()
             if time.time() - tsel > SELECT_S or not tsel:
-                a, pool, held = candidates({**cfg, "_probing": sum(c.w["rank"] == R_FAR for c in live.values())}, set(live), {c.w["key"] for c in live.values() if not c.receipt or c.w["first"]})      # 已经排进队的只是查结果：同 IP 的下一个可以开始
+                a, pool, held = candidates({**cfg, "_probing": sum(c.w["rank"] == R_FAR for c in live.values())}, set(live), [c.w["key"] for c in list(live.values()) if not c.receipt or c.w["first"]])      # 已经排进队的只是查结果：同 IP 的下一个可以开始
                 if not SPARE:
                     SPARE.extend(random.sample(a, min(20, len(a))))
                 out_ = 0
@@ -793,7 +895,7 @@ def main():
                         if c.w["key"] == w["key"] and c.w["rank"] > R_WIN and not c.receipt:
                             c.quit.set()
                             out_ += 1
-                pick = a[:max(0, int(cfg.get("max") or 25) - len(live))]
+                pick = pick_live(a, cfg, len(live))
                 if int(cfg.get("max") or 25) < 1000:              # 小范围试：只管选中的，别的还归主脚本
                     pool = [w["name"] for w in pick]
                 if pick and seen_chain is None:
@@ -832,7 +934,7 @@ def main():
         except OSError:
             pass
         try:
-            fa.save_json(STATE, {"at": 0, "wallets": [], "count": dict(CNT), "since": t0, "end": time.time()})
+            fa.save_json(STATE, {"at": 0, "wallets": [], "cap": AUTO["cap"], "count": dict(CNT), "since": t0, "end": time.time()})
         except OSError:
             pass
         log("stop", count=dict(CNT))

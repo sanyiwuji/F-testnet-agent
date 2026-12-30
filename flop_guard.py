@@ -202,7 +202,8 @@ class Fleet:
         c, d = jload(self.base / "ip-plan-config.json", {}) or {}, jload(self.base / "ip-plan.json", {}) or {}
         self.paused = set(d.get("paused") or ()) if isinstance(c, dict) and c.get("enabled") and isinstance(d, dict) else set()
         self.rec, self.live, self.claims, self.balance, self.wallets, self.waiting = [], 0, 0, 0.0, 0, Counter()
-        self.due = 0.0                       # 已经花够、下次领水能领到的合计（2 × 上次领水后付给矿工的，10–100）
+        self.due = 0.0                       # 已经花够、下次领水能领到的合计（2 × 上次领水后付给矿工的，最少 10，最多到官方的 24 小时上限）
+        cap = num((jload(self.base / "claim-rules.json", {}) or {}).get("cap")) or 100.0
         for p in glob.glob(str(self.base / "wallets" / "*")):
             if not os.path.exists(os.path.join(p, "wallet.json")) or os.path.basename(p) in self.paused:
                 continue
@@ -236,7 +237,7 @@ class Fleet:
             lt = ts(ls.get("time") or ls.get("at") or ls.get("t")) if isinstance(ls, dict) else 0.0
             paid = sum(r["p"] for r in self.rec[n0:] if r["b"] > lt) if lt else 0.0
             if paid >= 0.5:
-                self.due += min(100.0, max(10.0, 2 * paid))
+                self.due += min(cap, max(10.0, 2 * paid))
             try:
                 with open(os.path.join(p, "run.log"), "rb") as f:
                     f.seek(0, 2)

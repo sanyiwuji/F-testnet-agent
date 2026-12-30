@@ -317,7 +317,7 @@ NO_THINK = os.environ.get("FLOP_NO_THINK", "1") != "0"              # qwen3 模�
 EXPLORER_API = os.environ.get("FLOP_EXPLORER_API", "https://testnet.flopscan.io/api")
 VOUCHER_SOURCE = "Agent"        # 推理结算后铸给 agent 的凭证来源
 STUCK_GRACE_S = 15 * 60         # 通道开通超过 寿命+15 分钟仍未终结，算卡住
-MAX_STUCK = 2                   # 卡住的通道达到这个数就不再开新通道，避免继续锁钱
+MAX_STUCK = 5                   # 卡住的通道达到这个数就不再开新通道，避免继续锁钱（12-29 从 2 放宽：手续费一直 100 倍时，退不划算的小额通道越攒越多，会把还有余额的钱包挡住）
 IP_COOLDOWN_S = 4 * 3600        # 水龙头 ip_cooldown 没给等待时间时，默认等 4 小时
 PROVEN_BONUS = 1.5              # 加权随机时，给你结算成功过的矿工加权
 AUTO_RECLAIM = os.environ.get("FLOP_AUTO_RECLAIM", "1") != "0"  # 推理前自动回收已过期的卡住通道
@@ -2549,8 +2549,26 @@ def faucet_window_open():
     return _FAUCET_WIN[1]
 
 
+def claim_cap():
+    """官方每个钱包 24 小时最多能领多少（12-30 从 100 提到 10,000）。轻量领水程序从 /limits 读到就写进 claim-rules.json；没有文件按 100。"""
+    d = read_cache_json(BASE_DIR / "claim-rules.json", {})
+    v = d.get("cap") if isinstance(d, dict) else None
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 10 else 100.0
+
+
+def cap_lifted(claims):
+    """以前因为“24 小时领满了”在等的钱包：官方把上限提高以后就不用等了。"""
+    if claims.get("next_claim_reason") != "agent_daily_cap":
+        return False
+    d = read_cache_json(BASE_DIR / "claim-rules.json", {})
+    s, nb = (d.get("since") if isinstance(d, dict) else None), parse_time(claims.get("next_claim_after"))
+    return bool(isinstance(s, (int, float)) and s > 0 and nb and nb.timestamp() <= s + 86400)
+
+
 def _window_retry(claims, t):
     """被“水龙头忙”挡着在等的钱包：开闸了就不等了（离上次请求满 30 秒）。"""
+    if cap_lifted(claims):
+        return True
     if claims.get("next_claim_reason") != "faucet_busy" or not faucet_window_open():
         return False
     h = (claims.get("history") or [{}])[-1]
@@ -4022,6 +4040,62 @@ def last_chance_ok(mult, balance, escrow, claims, settlements):
 
 
 CUR_LAST = [False]
+CUR_LIFE = [None]          # 12-30：还没花够续领的钱包，余额还够试几次（见 lives_left）；None = 不用管
+LIFE_THIN = 3              # 只剩这么多次（含）以下：只挑靠谱的矿工，失败一次就歇
+
+
+def life_cost(mult):
+    """没做成一次最少亏多少：最低押金（这么小的押金，手续费高时退回来还不够付退款手续费）+ 开通道手续费（12-30 实测 0.0117 × 倍数）+ 小费。"""
+    return MIN_ESCROW + Decimal("0.0117") * Decimal(mult) + tip_reserve()
+
+
+def lives_left(claims, settlements, balance, mult):
+    """12-30：领水本身不花手续费，但领完必须先花够一笔（矿工实得 0.425）才能再领。这一笔没做成也要付手续费，
+    余额用光还没做成，这个钱包就再也领不了了。返回余额还够试几次；已经花够、没领过水、读不到数、或 mt-overrides.json 写了 "save_life": false 时返回 None。"""
+    if not mult or balance is None or not isinstance(claims, dict) or not claims.get("last_success") or spend_gap(claims, settlements) <= 0:
+        return None
+    ov = read_cache_json(BASE_DIR / "mt-overrides.json", {})
+    if isinstance(ov, dict) and ov.get("save_life") is False:
+        return None
+    one = MIN_ESCROW + last_chance_reserve(mult)          # 官方程序开通道前要核对的数（手续费多算 25%）
+    return 0 if Decimal(balance) < one else 1 + int((Decimal(balance) - one) / life_cost(mult))
+
+
+def life_survive(n):
+    """还剩 n 次机会时，大约多大概率能把“续领那一笔”花出去（每次约七成）。"""
+    return 1 - 0.3 ** max(int(n), 0)
+
+
+def life_pick(cands, lives, claims, state, balance, mult):
+    """机会不多的钱包怎么挑矿工。返回 (留下的候选, 说明)；一个不剩 = 这次先不开。
+    只看我们自己最近 24 小时在这一家的结果 r = (成 + 1) ÷ (成 + 坏 + 2)，回放 12-28～30 的记录：r < 0.65 的开成后只做成 54–59%，0.65 以上 75–100%。
+    领完水本来就要等 24 小时才能再领，前面这段时间等得起：越久越放宽，免得一直等。只剩 1 次：<12 小时 0.85、<24 小时 0.75、<48 小时 0.6；
+    2–3 次：<12 小时 0.75、<24 小时 0.6；4–6 次：<12 小时 0.6；再久就不限。留下的里面，机会少的按“这次成、或没成但还能再试”的概率从高到低试。"""
+    fleet_miner_stats()
+    hd, g = _FLEET.get("hd") or {}, _grant_key(claims)
+    if not hd:
+        return cands, ""                         # 刚换新版、还没统计出来
+    x = state.get("life") if isinstance(state.get("life"), dict) else {}
+    k = 1 if lives <= 1 else 2 if lives <= LIFE_THIN else 3
+    if x.get("g") != g or x.get("k", 9) > k:     # 新的一次领水，或机会又少了一档：重新开始等
+        x = state["life"] = {"g": g, "k": k, "t": iso(now())}
+        save_json(STATE, state)
+    h = max((now() - (parse_time(x.get("t")) or now())).total_seconds() / 3600, 0)
+    need = next((n for lim, n in {1: ((12, .85), (24, .75), (48, .6)), 2: ((12, .75), (24, .6)), 3: ((12, .6),)}[k] if h < lim), 0.0)
+
+    def rel(c):
+        bad, ok = (hd.get(house_key(c.get("endpoint"))) or [0, 0])[:2]
+        return (ok + 1) / (ok + bad + 2)
+    keep = [(rel(c), c) for c in cands]
+    keep = [(r, c) for r, c in keep if r >= need]
+    if k < 3:
+        fee, cost, bal = float(life_cost(mult) - MIN_ESCROW), float(life_cost(mult)), float(balance)
+
+        def score(r, c):                         # 开成的约九成；被拒只亏手续费，做坏了连押金一起亏
+            after = [life_survive((bal - fee - e) // cost) for e in (0.0, float(c.get("escrow") or 0))]
+            return 0.88 * r + 0.12 * after[0] + 0.88 * (1 - r) * after[1]
+        keep.sort(key=lambda z: -score(*z) - RNG.random() * 0.02)
+    return [c for _, c in keep], f"还没花够续领、余额只够再试 {lives} 次：只挑近 24 小时做成率 {need:.0%} 以上的矿工家（已等 {h:.1f} 小时，越久越放宽），候选 {len(cands)} → {len(keep)} 个"
 
 
 def reserve_for(balance, claims, settlements):
@@ -4031,7 +4105,10 @@ def reserve_for(balance, claims, settlements):
     fee = fee_reserve(_LAST_MULT[0])
     keep = max(fee, KEEP_BALANCE)
     CUR_TIGHT[0] = tight_ok(_LAST_MULT[0], balance, CUR_MIN_ESCROW or MIN_ESCROW, claims, settlements)
-    CUR_LAST[0] = not CUR_TIGHT[0] and last_chance_ok(_LAST_MULT[0], balance, CUR_MIN_ESCROW or MIN_ESCROW, claims, settlements)
+    CUR_LIFE[0] = lives_left(claims, settlements, balance, _LAST_MULT[0])
+    CUR_LAST[0] = not CUR_TIGHT[0] and (last_chance_ok(_LAST_MULT[0], balance, CUR_MIN_ESCROW or MIN_ESCROW, claims, settlements)
+                                        or (CUR_LIFE[0] is not None and 1 <= CUR_LIFE[0] <= LIFE_THIN and not CUR_SPEND_ALL
+                                            and Decimal(balance) >= (CUR_MIN_ESCROW or MIN_ESCROW) + last_chance_reserve(_LAST_MULT[0])))      # 机会不多：退款那份预留用不上，多出来的用来够到更靠谱的矿工
     if CUR_LAST[0]:
         lr = last_chance_reserve(_LAST_MULT[0])
         return lr, f"余额小、还欠续领花费：只留开通道手续费 {fmt(lr)}，先把续领那笔花出去"
@@ -4404,6 +4481,10 @@ MINER_BUSY_WAIT = {"MinerCapacityFullyReserved": 30 * 60, "OfferNonceUsed": 5 * 
                    "CalibrationUnavailable": 24 * 3600}   # 矿工校准失效（flopscan 显示 Invalidated）：结算不了，24 小时别选
 
 
+OPEN_GONE = {"used": ("OfferNonceUsed", 2 * 60, "报价刚被别人用掉"), "full": ("MinerCapacityFullyReserved", 5 * 60, "矿工满了"),
+             "no_cap": ("CalibrationUnavailable", 3600, "矿工的校准失效了"), "offer_expiring": (None, None, "报价快到期")}
+
+
 def _busy_file(miner):
     return BASE_DIR / ".miner-busy" / f"{re.sub(r'[^A-Za-z0-9]', '', str(miner))}.json"
 
@@ -4654,6 +4735,10 @@ def slots_free():
     if SESSION_SLOTS <= 0 or WORKDIR == BASE_DIR:
         return None
     d, n = BASE_DIR / ".session-slots", 0
+    try:
+        d.mkdir(mode=0o700, exist_ok=True)          # 12-29：全新的电脑上还没有这个目录，不建的话会当成“名额已满”，永远不开始推理
+    except OSError:
+        return None
     for i in range(SESSION_SLOTS):
         try:
             f = open(d / f"{i}.lock", "a+")
@@ -4813,7 +4898,7 @@ def _inference_flow(addr, state, settlements, rep):
         locked = sum((raw_to_flop(c.get("_escrow_raw") or c.get("escrow")) or Decimal(0)) for c in stuck)
         rep.add(f"  ⚠ 有 {len(stuck)} 条通道已过期但还没回收（{'、'.join(str(c.get('channel_id')) for c in stuck)}），"
                 f"锁住约 {fmt(locked)} FLOP 托管。可以手动运行 reclaim 命令重试（先加 --dry-run 看看）")
-        if len([c for c in stuck if not c.get("_small")]) >= MAX_STUCK or len(stuck) >= MAX_STUCK + 4:
+        if len([c for c in stuck if not c.get("_small")]) >= MAX_STUCK or len(stuck) >= MAX_STUCK + 8:
             rep.add(f"推理：卡住的通道已有 {len(stuck)} 条（上限 {MAX_STUCK}），先停止开新通道，避免继续锁钱")
             return False
 
@@ -4894,6 +4979,15 @@ def _inference_flow(addr, state, settlements, rep):
             retry_later(state, rep, f"养大：已经花够续领，这次没有押金 {fmt(_gb)} 以上的合适矿工，先攒着", RNG.randint(1500, 3000))
             return False
         rep.add(f"  养大：已经花够续领，只开押金 {fmt(_gb)} 以上的大单，候选 {len(cands)} 个")
+    life = CUR_LIFE[0] if CUR_LIFE[0] is not None and CUR_LIFE[0] <= 6 else None
+    if cands and life is not None:
+        cands, _lw = life_pick(cands, life, claims_now, state, balance, mult)
+        if _lw:
+            rep.add("  保命：" + _lw)
+        if not cands:
+            state.pop("no_cand_since", None)
+            retry_later(state, rep, f"保命：余额只够再试 {life} 次，这会儿没有够靠谱的矿工，先等等", RNG.randint(900, 1800))
+            return False
     if not cands:
         state.setdefault("no_cand_since", iso(now()))
         retry_later(state, rep, "没有可用的候选矿工（索引不可用、都在冷却、押金过高或余额不够）")
@@ -4913,7 +5007,7 @@ def _inference_flow(addr, state, settlements, rep):
     cap_gas = CAPACITY_CHECK != "0" and bool(mult) and Decimal(mult) > GAS_NORMAL_MAX
     cap_check = cap_tight or cap_gas
     for m in cands:
-        if fails + paid >= MAX_FAIL_PER_RUN:
+        if fails + paid >= (1 if life is not None and life <= LIFE_THIN else MAX_FAIL_PER_RUN):
             break           # 失败 + 白付手续费的拒绝，每轮合计最多 MAX_FAIL_PER_RUN 次
         if CUR_LEFTOVER[0] and fails + busy >= LEFTOVER_ATTEMPTS:
             break           # 零头推理每轮最多试 LEFTOVER_ATTEMPTS 个矿工
@@ -5010,7 +5104,9 @@ def _inference_flow(addr, state, settlements, rep):
         if result == "channel_open":
             retry_later(state, rep, "失败后通道仍未关闭，先不开新通道")
             return False
-    if attempted:
+    if life is not None and life <= LIFE_THIN and fails + paid:
+        retry_later(state, rep, f"保命：余额不多，这次没做成（白付了手续费），歇一阵再试，免得赶上矿工或链上出问题时连着亏", RNG.randint(2700, 5400) if fails else RNG.randint(600, 1200))
+    elif attempted:
         retry_later(state, rep, f"本轮失败 {fails} 次（失败的矿工 {MINER_COOLDOWN_S // 3600} 小时内不再选）")
     elif busy:
         retry_later(state, rep, "候选矿工正被其他钱包占用或报价刚被用掉", wait=180)
@@ -5115,14 +5211,26 @@ def _wss_connect_failed(r):
     return "rpc_unreachable" in msg or "rpc unreachable" in msg or "could not connect to wss" in msg
 
 
+def rpc_lag():
+    """12-30：这个节点已确认的区块落后几块（flop_multiturn.mjs 发现落后太多、什么都没提交就退出时才写）；没有 = None。"""
+    m = _safe_json(WORKDIR / "mt-stats.json", None)
+    return m.get("rpc_lag") if isinstance(m, dict) else None
+
+
 def run_flop_wss(args, **kw):
     """要用 WSS 的 CLI 命令：官方 wss 连不上（还没开通道、什么都没提交）就换备用 RPC 再跑一次。
     连不上的地址全队记 WSS_DOWN_S 秒，这段时间别的钱包直接先用能连上的。返回 run_flop 的结果，另加 r["rpc"]。"""
     r = None
     for url in wss_order():
+        if r is not None and r.get("lag"):
+            try:
+                (WORKDIR / "mt-stats.json").unlink()        # 上一个节点留下的统计，免得看错
+            except OSError:
+                pass
         r = run_flop(args, rpc=url, **kw)
         r["rpc"] = url
-        if not _wss_connect_failed(r):
+        r["lag"] = rpc_lag() if kw.get("bin") else None
+        if not r["lag"] and not _wss_connect_failed(r):
             return r
         _mark_wss_down(url)
     return r
@@ -5262,7 +5370,7 @@ def note_close_need(m, mts):
 TIP_MAX = Decimal("0.2")        # 小费再高也不超过这个数
 
 
-OPEN_ERA = int(os.environ.get("FLOP_OPEN_ERA", "32"))      # 12-24：开通道交易的有效期（区块，约 1 分钟）；0 = 用官方默认的 512（约 17 分钟）。小费都满分时，有效期短的排前面
+OPEN_ERA = int(os.environ.get("FLOP_OPEN_ERA", "16"))      # 开通道交易的有效期（区块，约 30 秒）；0 = 用官方默认的 512（约 17 分钟）。12-30：32 → 16，没进区块就在原地重交（flop_multiturn.mjs 的 open_tries）
 TIP_HARD_MAX = Decimal("1")    # 自动跟价时，tip_max 写得再高也不超过这个数
 TIP_DEF, TIP_MAX_DEF = Decimal("0.06"), Decimal("0.2")      # 12-25：没写 mt-overrides.json 也自动跟价；读不到行情时先付 0.06，最多 0.2
 TIP_EVERY_S = 300              # 行情（最近区块里开通道付多少小费才进得去）多久看一次
@@ -5363,7 +5471,7 @@ def mt_summary(mts):
     if not mts:
         return None
     out = {k: mts.get(k) for k in ("turns", "gn", "target_gn", "cap", "stop", "error", "seconds")}
-    for k in ("max_duration", "usable_blocks", "wait_s", "rpc_retries", "block_s", "v", "h2", "ack_retries", "busy_waits", "first_tries", "ab", "tip", "tip_floor", "era", "open_via", "open_dead", "open_s", "open_tx_ok", "fix", "ev", "ev_pause", "close"):
+    for k in ("max_duration", "usable_blocks", "wait_s", "rpc_retries", "block_s", "v", "h2", "ack_retries", "busy_waits", "first_tries", "ab", "tip", "tip_floor", "era", "open_via", "open_dead", "open_s", "open_tx_ok", "open_tries", "open_quit", "fix", "ev", "ev_pause", "close"):
         if mts.get(k) is not None:
             out[k] = mts.get(k)
     ts = sorted(float(x) for x in (mts.get("per_turn_s") or []) if isinstance(x, (int, float)))
@@ -5647,8 +5755,18 @@ def run_session(addr, m, settlements, rep, agent_state, prompts):
     if mts and mts.get("tip_skip"):
         rep.add(f"    没开通道：现在开通道要付约 {mts.get('tip_floor')} FLOP 小费才进得去，这次最多能付 {mts.get('tip')}（上限 {fmt(tip_cfg()['max'])}，也看余额够不够）；没提交、没花钱")
         return "tip_high"
+    if mts and mts.get("rpc_lag"):
+        rep.add(f"    没开通道：两个节点的已确认区块都落后（{mts['rpc_lag']} 块），交了也等不到结论；没提交、没花钱，过一会儿再试")
+        return "rpc_down"
+    if mts and mts.get("open_gone"):       # 12-30：提交前就查到开不成：没提交、没花钱，换矿工
+        kind, wait, why = OPEN_GONE.get(mts["open_gone"], (None, None, str(mts["open_gone"])))
+        if kind:
+            mark_miner_busy(m["miner"], kind, wait)
+        rep.add(f"    没开通道：提交前查到{why}；没提交、没花钱，换一个矿工")
+        return "busy"
     if mts and mts.get("tip_floor") is not None:
         rep.add(f"    小费：付了 {mts.get('tip')} FLOP（现在的门槛约 {mts['tip_floor']}），{'进了区块' if mts.get('open_tx_ok') else '没成功'}，用时 {mts.get('open_s')} 秒"
+                + (f"，交了 {mts['open_tries']} 次" if (mts.get("open_tries") or 1) > 1 else "")
                 + ("；通知没收到，是自己到链上查到通道已经开成的" if mts.get("open_via") == "poll" else ""))
     if mts and isinstance(mts.get("close"), dict):
         _c = mts["close"]
@@ -5739,7 +5857,8 @@ def run_session(addr, m, settlements, rep, agent_state, prompts):
     settlements.append(rec)
     save_json(SETTLEMENTS, settlements)
     rep.sessions.append(rec)
-    rpc_note(r.get("rpc"), channel, ok, rec["error"])
+    if not (mts or {}).get("open_dead"):        # 12-30：没排进区块、被链上拒绝，不是节点的错，不拿来比较节点
+        rpc_note(r.get("rpc"), channel, ok, rec["error"])
 
     if ok:
         rep.add(f"    ✓ 推理成功并{'协作结算' if coop else '结算上链'}：通道 {channel}，结算 tx {tx_link(rec['settle_tx'])}")
@@ -6571,7 +6690,8 @@ def fleet_miner_stats():
     if not fresh:
         cutoff = now() - timedelta(hours=FLEET_WINDOW_H)
         files = sorted(wallets_root().glob("*/settlements.json")) if WORKDIR != BASE_DIR else [SETTLEMENTS]
-        stats, house = {}, {}
+        stats, house, hd = {}, {}, {}
+        d_cut = now() - timedelta(hours=24)
         h_cut = now() - timedelta(hours=max(house_cfg()[0], 0))
         fg = read_cache_json(BASE_DIR / "guard-lists.json", {})      # 12-27：自检认定是我们自己程序的问题：那一家这个时间以前的失败不算
         fg = fg.get("forget") if isinstance(fg, dict) and isinstance(fg.get("forget"), dict) else {}
@@ -6591,6 +6711,10 @@ def fleet_miner_stats():
                     r, k = house_result(s), house_key(s.get("endpoint"))
                     if r and k:
                         house.setdefault(k, [0, 0])[0 if r < 0 else 1] += 1      # [坏, 成]
+                if t >= d_cut:
+                    r, k = house_result(s), house_key(s.get("endpoint"))
+                    if r and k:
+                        hd.setdefault(k, [0, 0])[0 if r < 0 else 1] += 1         # 12-30：24 小时的，余额快用光的钱包按它挑（见 life_pick）
                 rec = stats.setdefault(s["miner"], [0, 0, 0.0, 0.0, 0.0])
                 t1 = parse_time(s.get("started"))
                 if s.get("channel") and t1 and t >= t1:      # 实际产出：占用小时数、做成的凭证（失败的算 0）
@@ -6610,13 +6734,14 @@ def fleet_miner_stats():
                     rec[1] += 1
                 elif not s.get("channel") and (to_dec(s.get("net_spent")) or Decimal(0)) > Decimal("0.001"):
                     rec[1] += 1   # 12-20：开通道交易上链后被拒（报价被抢 / 容量满），没建成通道但付了手续费，也算失败
-        d = {"at": time.time(), "window_h": FLEET_WINDOW_H, "stats": stats, "house": house}
+        d = {"at": time.time(), "window_h": FLEET_WINDOW_H, "stats": stats, "house": house, "hd": hd}
         if WORKDIR != BASE_DIR:
             try:
                 save_json(path, d)
             except OSError:
                 pass
     _FLEET["stats"], _FLEET["house"] = d["stats"], d.get("house") if isinstance(d.get("house"), dict) else {}
+    _FLEET["hd"] = d.get("hd") if isinstance(d.get("hd"), dict) else {}
     return _FLEET["stats"]
 
 
@@ -7432,7 +7557,7 @@ def claim_info(claims):
         why = {"ip_cooldown": "这个代理 IP 最近有别人领过水（水龙头 IP 冷却）",
                "ip_range_daily_budget": "同网段当日额度用完"}.get(lastrec.get("reason"), "nonce 待复查")
     nca = parse_time(claims.get("next_claim_after"))
-    if nca and nca > at:
+    if nca and nca > at and not cap_lifted(claims):
         at, why = nca, {"faucet_busy": "水龙头排队已满"}.get(claims.get("next_claim_reason"), claims.get("next_claim_reason") or "稍后再试")
     rng = faucet_range()
     nst_ok = bool(claim_nst()) and not PROXY_NST
@@ -8959,10 +9084,21 @@ def _claim_in_flight(p):
     return bool(t and now() - t < timedelta(hours=6 if p.get("maybe_paid") else 2))
 
 
+def _refill_due(claims, settlements):
+    """花够了的钱包下次大约能领多少：上次领水后付给矿工的 2 倍，最少 10，最多到官方的 24 小时上限（claim_cap）；没花够 = 0。"""
+    lt = parse_time((claims.get("last_success") or {}).get("time")) if isinstance(claims, dict) else None
+    if not lt or spend_gap(claims, settlements) > 0:
+        return 0.0
+    p = sum(float(to_dec(x.get("minerPaid")) or 0) for x in settlements[-80:] if (parse_time(x.get("time")) or lt) > lt)
+    return min(claim_cap(), max(10.0, 2 * p))
+
+
 def build_ip_plan(old=None):
     """按代理 IP 分组排分工（只读本地记录，不联网，不改代理清单）：
     每个 IP 里领过水、余额最多的当主力；主力还能用（余额够一条通道，或已花够在等续领）时，同 IP 没领过水的地址都停；
-    整个 IP 都没领到过、或主力亏空满 3 小时，留一个没领过水的去领，其余停。"""
+    整个 IP 都没领到过、或主力亏空满 3 小时，留一个没领过水的去领，其余停。
+    12-29：ip-plan-config.json 写 "keep": 2 = 每个 IP 固定留两个地址在跑，其余全停当备用。先后：能开单或花够了在等续领的
+    （余额 + 该领的多的在前）→ 没领过水的 → 亏空的。选中了就一直是它，亏空满 3 小时才换备用的上。"""
     old = old if isinstance(old, dict) else {}
     table, groups, t = load_proxy_table(), {}, time.time()
     if table is None:
@@ -8976,6 +9112,9 @@ def build_ip_plan(old=None):
     inbox = {f.name.split(".")[0] for f in (BASE_DIR / "light-claims").glob("*.json") if (_safe_json(f, {}) or {}).get("final")
              and ((_safe_json(f, {}) or {}).get("rec") or {}).get("result") == "success"} if (BASE_DIR / "light-claims").is_dir() else set()
     out = {"at": t, "paused": [], "starter": [], "hungry": [], "main": {}, "broke": {}}
+    keep_n, prev_keep, weak = max(0, _int_or(ip_plan_config().get("keep"))), set(old.get("keep") or ()), old.get("weak") if isinstance(old.get("weak"), dict) else {}
+    if keep_n:
+        out["keep"], out["weak"] = [], {}
     cnt = {"ips": len(groups), "ok": 0, "wait_refill": 0, "broke": 0, "empty": 0}
     prev_paused, prev_start = set(old.get("paused") or ()), set(old.get("starter") or ())
     for ds in groups.values():
@@ -8990,7 +9129,7 @@ def build_ip_plan(old=None):
             got = bool(c.get("last_success")) or any(isinstance(h, dict) and h.get("result") == "success" for h in c.get("history") or [])
             got = got or d.name in inbox or d.name in chain      # 12-24：钱已经到了、只是本地还没记上：别停它，让它跑起来补记录
             info.append({"n": d.name, "got": got, "bal": _status_balance(d.name) or Decimal(0), "pending": _claim_in_flight(c.get("pending")),
-                         "spent": got and spend_gap(c, s) <= 0,
+                         "spent": got and spend_gap(c, s) <= 0, "due": _refill_due(c, s) if keep_n and got else 0.0, "dud": not got and bool(c.get("spend_missing_at")),
                          "fed": any(x.get("ok") and (parse_time(x.get("time")) or day) > day for x in s[-60:])})
         claimed, fresh = [x for x in info if x["got"]], [x for x in info if not x["got"]]
         starter = None
@@ -9011,10 +9150,23 @@ def build_ip_plan(old=None):
         else:
             cnt["empty"] += 1
             starter = True
-        if starter and fresh:
+        if starter and fresh and not keep_n:
             keep = next((x for x in fresh if x["n"] in prev_start), None) or next((x for x in fresh if x["pending"]), None) or fresh[0]
             out["starter"].append(keep["n"])
             fresh = [x for x in fresh if x is not keep]
+        if keep_n:
+            def tier(x):
+                if not x["got"]:
+                    return 0 if x["dud"] else 1             # dud：官方说它领过、没花够，本地却没记录（早期的 1 FLOP），开不起单也领不了
+                if x["bal"] >= IP_VIABLE_BAL or x["spent"]:
+                    return 3
+                since = out["weak"][x["n"]] = float(weak.get(x["n"]) or t)       # 亏空：正在推理时余额会暂时变少，满 3 小时才算
+                return 3 if x["n"] in prev_keep and t - since < IP_BROKE_S else 0
+            order = sorted(info, key=lambda x: (tier(x), x["n"] in prev_keep, not x["got"] and bool(x["pending"] or x["n"] in prev_start), float(x["bal"]) + x["due"]), reverse=True)
+            out["keep"] += [x["n"] for x in order[:keep_n]]
+            out["starter"] += [x["n"] for x in order[:keep_n] if not x["got"] and x["n"] not in out["starter"]]
+            out["paused"] += [x["n"] for x in order[keep_n:] if x["n"] not in inbox]       # 刚领到、还没记上账的：先跑一趟记上，下次再停
+            continue
         # 还有领水请求没出结果的先跑完再停；已经停下的不再因为旧请求恢复
         out["paused"] += [x["n"] for x in fresh if not x["pending"] or x["n"] in prev_paused]
     out["ips"] = sorted(([d.name for d in ds] for ds in groups.values()), key=lambda ns: _natural(ns[0]))   # 给监控网页的 IP 矩阵用
