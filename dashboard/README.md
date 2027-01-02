@@ -65,7 +65,8 @@ python3 flop_hourly_report.py agent100 --name PC-B --push http://数据服务地
 | `faucet` | 领水：`n` 次数、`amt` 金额，后缀同上；`rejects1` 是被拒原因 |
 | `voucher` | 凭证：`d1`、`d24` 是链上新增，`total` 是累计 |
 | `addr` | 钱包分布：`ok6` 6 小时内成功过、`wait` 正常等待、`stuck` 卡住；`stuck_rows` 是卡住的原因 |
-| `balance` | 所有钱包余额合计 |
+| `balance`、`balance_paused`、`paused` | 所有钱包余额合计；其中停着的地址有多少、有几个 |
+| `race` | 长单没抢到空位白付的手续费（已经算进花费） |
 | `series` | 最近 48 个整点小时的明细，`t0` 是第一格的时间，最后一格是还没过完的这一小时 |
 | `vhist` | 24 小时内单笔凭证的分布，`edges` 是分档界线 |
 | `ips` | 每个代理 IP 一行，见下面。没开 IP 分工时是空的 |

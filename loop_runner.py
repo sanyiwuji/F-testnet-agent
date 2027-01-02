@@ -183,7 +183,7 @@ def choose(names, due, last, running, roles, cfg, t, slots):
     """从到点的钱包里挑下一个。返回 (名字, 这一趟算什么) 或 (None, None)。running = {名字: (算什么, 开始时间)}，last = {名字: 上一趟什么时候结束}。"""
     act, young = Counter(), 0
     for k, a in running.values():
-        act[k] += k != "到账" or t - a < 150                     # 到账的并完账会接着推理，跑很久：只数刚开始的
+        act[k] += k not in ("到账", "看一眼") or t - a < 150     # 到账的并完账、看一眼的看完，都可能接着推理，跑很久：只数刚开始的
         young += k in ("拿凭证", "养号", "欠花费") and t - a < 60
     got, owe, big, grow, idle = [], [], [], [], []
     for n in names:

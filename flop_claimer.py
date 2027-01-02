@@ -424,6 +424,29 @@ def sign(ws):
     return ok
 
 
+class Pace:
+    """12-31：官方网站按线路限次数（实测同一个出口一分钟大约 5 次），超了封 60 秒，返回里写明还要等几秒。
+    以前每个钱包各等各的、一律至少等 60 秒；现在同一条线路的钱包一起等到它说的时间，封着的时候谁都不发。
+    （试算过“被限后放慢敲门”：撞限流更少，但敲门也少了三四成，不划算，所以只等、不放慢。）"""
+    def __init__(self):
+        self.lk, self.until = threading.Lock(), {}
+
+    def ask(self, key, now):
+        """这条线路还要等几秒；0 = 现在就能发。"""
+        with self.lk:
+            u = self.until.get(key, 0)
+            if u <= now:
+                self.until.pop(key, None)
+                return 0
+            return u - now + random.uniform(0.5, 4)
+
+    def hit(self, key, now, ra):
+        """被限了：整条线路等 ra 秒（乱写的最多当 10 分钟）。"""
+        with self.lk:
+            self.until[key] = max(self.until.get(key, 0), now + max(1, min(ra, 600)))
+
+
+PACE = Pace()
 BAD_502 = 2                # 同一个 nonce 连着几次 502 就换新的
 DEAD_502 = 3               # 排队回执连着查到几次 502 就算票死了（12-28 跟踪 86 张：变成 502 的再没好过；能到账的 5 分钟内就到账）
 NONCES = 8                 # 一次签几个备用 nonce：一张票只有一两成能到账，死了要能马上换下一个
@@ -529,7 +552,11 @@ class Claim(threading.Thread):
                 if t >= self.next_at:
                     self.guard(self.poll)
             elif t >= self.next_at and GATE["open"] and t - GATE["at"] < 20:
-                self.guard(self.post)
+                d = PACE.ask(self.w.get("key"), t)
+                if d:
+                    self.next_at = t + d
+                else:
+                    self.guard(self.post)
             STOP.wait(1.0)
         if not self.done:
             if self.maybe:                                        # 停的时候还没结论、可能已经付款：交回给主脚本复查
@@ -575,6 +602,8 @@ class Claim(threading.Thread):
         wait = lambda d, lo=1: setattr(self, "next_at", time.time() + max(lo, retry_after(h, d)) + jit)  # noqa: E731
         if st == 503 and j.get("queue") == "busy":                # 入口挡下、没有转发：按它说的时间原样再发
             CNT["poll_busy" if polling else "edge_busy"] += 1
+            if not polling:
+                self.cf429 = 0
             return wait(10 if polling else 30, 3 if polling else 10)
         if not polling:
             self.fwd += 1
@@ -585,6 +614,8 @@ class Claim(threading.Thread):
             log("fwd", w=self.w["name"], st=st, r=reason, k=self.w["rank"], left=self.w["left"], age=self.w["age"], sp=self.w["sp"], first=self.w["first"], old=bool(self.w["pend"]) and self.nonce == self.w["pend"], ms=round((time.time() - self.sent) * 1000))
         if not polling and st != 502 and st != 429:
             self.n502 = 0
+        if not polling and st != 429:
+            self.cf429 = 0
         if st == 202:
             rc = j.get("receipt")
             if j.get("status") == "pending" and isinstance(rc, str) and re.fullmatch(r"0x[0-9a-f]{32}", rc):
@@ -611,6 +642,8 @@ class Claim(threading.Thread):
             return self.finish("paid", amount=j["amount"], sp=self.w["sp"], fin=fin)
         CNT[f"r_{st}_{reason or ('html' if txt.lstrip().startswith('<') else 'none')}"] += 1
         if polling:
+            if st == 429 and not reason:
+                PACE.hit(self.w.get("key"), time.time(), retry_after(h, 60))
             if st == 502 and reason == "transfer_failed":
                 self.maybe = False
                 self.put({"result": "refused", "code": "FAUCET_REFUSED", "reason": reason, "message": str(j.get("error"))[:200]}, True)
@@ -649,9 +682,13 @@ class Claim(threading.Thread):
             det = j.get("details") if isinstance(j.get("details"), dict) else {}
             if not reason or reason == "daily_cap":               # 按 IP 限流的网页 / 全网额度满：多等一会儿，连续几次就先放下
                 self.cf429 += 1
-                if self.cf429 < 4:
-                    return wait(300 if not reason else 60, 60)
+                if not reason:
+                    PACE.hit(self.w.get("key"), time.time(), retry_after(h, 60))
+                if self.cf429 < (6 if not reason else 4):
+                    return wait(60, 1 if not reason else 60)      # 按线路限的：到它说的时间再发，同线路的一起等（PACE）
             ra = retry_after(h, 3600)
+            if not reason:                                        # 连着 6 次都在封：先换别的线路敲，10 分钟后再来
+                ra = max(ra, 600)
             nxt = det.get("nextEligibleAt") or det.get("nextFreeAt") or fa.iso(fa.later(fa.now(), ra))
             if not self.maybe:
                 self.put({**rec, "code": "RATE_LIMITED", "until": nxt}, True)
@@ -864,7 +901,7 @@ def main():
         except OSError:
             pass
         fa.save_json(STATE, {"at": time.time(), "wallets": sorted(set(live) | set(pool) | set(extra)), "live": len(live), "pid": os.getpid(), "since": t0,
-                             "gate": dict(GATE), "ver": 7, "cap": AUTO["cap"], "queued": sum(bool(c.receipt) for c in list(live.values())), "count": dict(CNT)})
+                             "gate": dict(GATE), "ver": 7, "cap": AUTO["cap"], "held_ip": len(PACE.until), "queued": sum(bool(c.receipt) for c in list(live.values())), "count": dict(CNT)})
     try:
         while time.time() - t0 < MAX_RUN_S:
             cfg = config()

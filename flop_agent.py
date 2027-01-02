@@ -223,7 +223,7 @@ RECENT_PENALTY = 0.25          # 降权系数
 PROMPT_COUNT = int(os.environ.get("FLOP_PROMPT_COUNT", "3000"))
 RNG = random.SystemRandom()    # 选矿工、抽间隔、洗牌都用系统随机源
 MAX_FAIL_PER_RUN = 2           # 每轮推理最多失败 2 次
-MAX_CANDIDATES = 20            # 每轮最多尝试的矿工数（12-20 从 10 改成 20：候选少时全队挤同几个矿工，经常被自己别的钱包占着）
+MAX_CANDIDATES = 40            # 12-31 从 20 改成 40（没报价的、自己别的钱包占着的跳过几乎不花时间）。每轮最多尝试的矿工数（12-20 从 10 改成 20：候选少时全队挤同几个矿工，经常被自己别的钱包占着）
 MAX_ESCROW = Decimal(os.environ.get("FLOP_MAX_ESCROW", "20"))  # 单次托管上限
 FEE_RESERVE = Decimal(os.environ.get("FLOP_FEE_RESERVE", "0.2"))  # 托管之外留的手续费：开通道约 0.05，失败后退款交易（expireForceOpen/timeout）也要约 0.06；
 # 原来留 0.1，开完通道只剩约 0.05，退款交易付不起手续费（1010 Inability to pay some fees），钱就卡在通道里（2026-12-03 实测）
@@ -472,9 +472,9 @@ MT_CYCLE_ESCROW = Decimal(os.environ.get("FLOP_MT_CYCLE_ESCROW", "50"))   # 两�
 MT_EST_BLOCKS = int(os.environ.get("FLOP_MT_EST_BLOCKS", "870"))          # 估预计凭证时按这么多可用区块算（多数通道寿命 1200 − 330）
 RATE_STORAGE_PREFIX = "130ba67ef498736437f36679a246a754648e6b8e92ce856eade5e985d5c8c9fe"   # twox128(ComputeChannel)+twox128(MinerCapacityReservationRate)
 CUR_HIGH_ESCROW = [None]    # 本轮这个钱包能用的高档托管上限；None = 只用便宜档
-MT_OVERRIDABLE = ("fill", "close_margin_blocks", "max_blocks", "turn_budget_s", "max_wall_s", "max_doc_chars", "max_turns",
+MT_OVERRIDABLE = ("fill", "close_margin_blocks", "short_life", "short_margin", "max_blocks", "turn_budget_s", "max_wall_s", "max_doc_chars", "max_turns",
                   "first_retry_within_s", "fast_fail", "max_fails", "min_doc_chars", "h2_ping_s",
-                  "open_fail_fast", "open_wait_s")   # mt-overrides.json 里能改的键（不用重启 runner）
+                  "open_fail_fast", "open_wait_s", "offer_wait_s")   # mt-overrides.json 里能改的键（不用重启 runner）
 MT_PRICE = Decimal("2e-8")          # 每 G_n 的价格 = 每 G_n 的凭证（链上 modelRegistry.marketStates.epochPricePerGflop = 2e10 raw）
 CAP_STORAGE_PREFIX = "539f98b909cfe8e8302962f85ef79ea25bb3ebca2f8052bb57cc401c9814665f"   # twox128(HwCalibration)+twox128(BenchmarkBurstCaps)
 CAP_LEASE_BLOCKS = 604800           # hwCalibration.calibrationLeaseBlocks：校准过了这么多区块就失效
@@ -505,6 +505,7 @@ MINERS = WORKDIR / "miners.json"           # discover 的结果缓存
 PROMPTS_FILE = WORKDIR / "prompts.json"    # 推文题库，可编辑
 
 BASE_DIR = WORKDIR                         # 主钱包目录；子钱包在 BASE_DIR/wallets/<名字>/
+
 
 # 矿工白名单文件（可选，放在 BASE_DIR）：存在时以它为准，覆盖 FLOP_MINER_ALLOW 环境变量——改名单不用重启运行器。
 # 写法：矿工名用逗号或换行分隔，# 开头是注释；写 * 或者没有任何名字 = 不限（靠筛选条件选矿工）。删掉这个文件就回到环境变量。
@@ -3318,6 +3319,14 @@ def _miners_age(data):
     return (now() - ts) if ts else None
 
 
+def list_thin(fresh, cur):
+    """12-31：断网那会儿拉的名单只有一小半（有成功率的 428 个，平时 1,800），存下来以后三小时都找不到好矿工。
+    比原来少四成以上、原来那份又没超过一天的，算没拉全。"""
+    n = lambda d: sum(1 for m in (d.get("miners") or []) if isinstance(m, dict) and m.get("success_rate") is not None) if isinstance(d, dict) else 0  # noqa: E731
+    t = parse_time((cur or {}).get("orig_updated_at") or (cur or {}).get("updated_at")) if isinstance(cur, dict) else None
+    return bool(t and now() - t < timedelta(hours=24) and n(fresh) < 0.6 * n(cur))
+
+
 def load_miners(rep):
     """矿工列表。多钱包（--wallet）时所有钱包共用 BASE_DIR/miners-shared.json，超过 DISCOVER_SHARED_MIN 分钟就由
     抢到锁的那个钱包重新检索并写回；别的钱包同时发现过期时先用旧的，不重复检索。共用列表还不存在时等别人检索完
@@ -3347,13 +3356,14 @@ def load_miners(rep):
                 fresh = discover(rep)
                 got_src = sum(int(r.get("count") or 0) for r in ((fresh or {}).get("sources") or []) if isinstance(r, dict)) \
                     if isinstance(fresh, dict) else 0
-                if isinstance(fresh, dict) and fresh.get("miners") and got_src > 0:
+                thin = a2 is not None and list_thin(fresh, cur)
+                if isinstance(fresh, dict) and fresh.get("miners") and got_src > 0 and not thin:
                     save_json(shared, fresh)
                     return fresh
                 if isinstance(fresh, dict):   # pre-minerfix 补丁：索引源全部拉空——不覆盖旧列表，10 分钟后再试
                     errs = "；".join(f"{r.get('name')}: {r.get('error') or r.get('http')}" for r in fresh.get("sources") or []
                                     if isinstance(r, dict))
-                    rep.add(f"  ⚠ 矿工索引源全部拉空（{errs[:300]}）")
+                    rep.add("  ⚠ 这次只拉到一小部分矿工（网络不好？），不覆盖原来的" if thin else f"  ⚠ 矿工索引源全部拉空（{errs[:300]}）")
                     keep = cur if a2 is not None else fresh
                     keep = dict(keep)
                     keep.setdefault("orig_updated_at", keep.get("updated_at"))
@@ -3451,21 +3461,50 @@ def miner_price(miner, slug):
     return max(pr) if pr else None
 
 
-def best_offer(rows, miner, max_age_s):
+_GONE = {"t": 0.0, "at": {}}
+OFFER_GONE_S = 180             # “问过了，没有报价”记多久
+
+
+def offers_gone(miner=None):
+    """12-31：某个钱包刚直接问过官方信箱、这家一份报价都没有了：那之前挂的都算用掉了，别的钱包 3 分钟内不用再去问同一份旧报价
+    （以前一小时要白问两万多次，一轮 20 家常常全是没了的）；这家之后新挂的照样能选。
+    给矿工地址 = 记一笔；不给 = 返回全队最近的记录 {矿工: 时间}。"""
+    d = BASE_DIR / ".offer-gone"
+    try:
+        if miner:
+            d.mkdir(exist_ok=True)
+            p = d / miner
+            p.touch()
+            _GONE["at"][miner] = time.time()
+        elif time.time() - _GONE["t"] > 10:
+            t = time.time()
+            _GONE["at"] = {e.name: e.stat().st_mtime for e in os.scandir(d) if t - e.stat().st_mtime < OFFER_GONE_S}
+            _GONE["t"] = t
+    except OSError:
+        pass
+    return _GONE["at"]
+
+
+def best_offer(rows, miner, max_age_s, asked=False):
     """从报价记录里挑这个矿工 max_age_s 内发布的、最低押金的一条。返回
     {min_escrow(FLOP), model, age_s, published_ms, max_turns, fee_profile, expiry, rel, n_fresh}，没有返回 None。"""
     slugs = model_slugs()
     t_ms = time.time() * 1000
     best, n = None, 0
+    gone = 0.0 if asked else offers_gone().get(miner, 0.0)       # asked = 这些记录就是刚问回来的
     for row in rows:
         o = row.get("offer") if isinstance(row, dict) else None
         if not isinstance(o, dict) or o.get("miner") != miner:
             continue
         pub = row.get("publishedAt")
+        if gone and isinstance(pub, (int, float)) and pub < (gone - 3) * 1000:
+            continue
         if isinstance(pub, (int, float)) and pub < t_ms - max_age_s * 1000:
             continue
         if row.get("capacity_fits") is False:
             continue      # 镜像实测这个矿工的容量已满：开通道会被拒、白付手续费
+        if 0 < _int_or(o.get("maxDuration")) < MAX_DURATION_S:
+            continue      # 12-31：报价时长不到我们要的 1200 块，官方程序一定说“没有对得上的报价”
         v = to_dec(o.get("minEscrow"))
         slug = slugs.get(str(o.get("modelHash") or "").lower())
         if v is None or not slug:
@@ -3490,7 +3529,7 @@ _OFFER_DIRECT = [False]   # build_candidates 设置：候选少时逐个矿工�
 _OFFER_HEAD = [None]      # 报价的 expiry（区块号）要大于它才算还活着：当前区块估计 + OFFER_EXPIRY_MARGIN
 _HEAD = {}
 OFFER_EXPIRY_MARGIN = 60  # 报价至少还要活这么多个块才用（约 1 分钟多：从选中到 CLI 去信箱找报价的时间）
-BLOCKS_PER_S_MAX = 1.0    # 实测约 0.8 块/秒；估当前区块时往大里估（宁可早一点当它过期）
+BLOCKS_PER_S_MAX = 0.6    # 12-31 实测约 0.48 块/秒（以前 0.8）；估当前区块时往大里估一点（宁可早一点当它过期）
 
 
 def head_est():
@@ -3530,12 +3569,34 @@ def offer_still_live(m, rep):
     return False
 
 
+_AHEAD = {}                    # 矿工 → (问的时间, 返回)：一次并行问好几家，省得一家一家等
+AHEAD_N, AHEAD_S = 6, 15.0
+
+
+def ask_ahead(ms):
+    """12-31：开通道前要问官方信箱“这家现在还有没有报价”，以前一家一家问，线路慢的电脑一轮 20 家要一分多钟，问完前面的后面的又没了。
+    现在一次并行问接下来的 6 家；15 秒内的结果直接用。"""
+    if SESSION_VIA == "force" or not _MBL.get("by") or not ms or time.time() - (_AHEAD.get(ms[0]["miner"]) or (0,))[0] < AHEAD_S:
+        return
+    if miner_busy(ms[0]["miner"]):
+        return
+    todo = [m["miner"] for m in ms if str(m.get("indexer") or OFFER_INDEXER) == OFFER_INDEXER and not miner_busy(m["miner"])
+            and time.time() - (_AHEAD.get(m["miner"]) or (0,))[0] >= AHEAD_S / 2]
+    if len(todo) < 2 or todo[0] != ms[0]["miner"]:
+        return
+    with ThreadPoolExecutor(max_workers=AHEAD_N) as ex:
+        for a, r in zip(todo, ex.map(lambda a: http_json(f"{OFFER_INDEXER}/api/session-offers?limit=100&miner={urllib.parse.quote(a)}", 15), todo)):
+            _AHEAD[a] = (time.time(), r)
+
+
 def offer_ready_now(m, rep):
     """12-23：开通道前直接问官方信箱一次（1–2 秒）：这个矿工此刻还有没有能用的报价。热门矿工同时只挂 1–2 份，被人用掉后要等它补发，
     整份列表最多晚 4 分钟；不先问就启动 CLI，要白等十几秒再报 no live signed offer。按需报价的镜像、问不到时照旧。"""
     if SESSION_VIA == "force" or not _MBL.get("by") or str(m.get("indexer") or OFFER_INDEXER) != OFFER_INDEXER:
         return offer_still_live(m, rep)
-    code, x = http_json(f"{OFFER_INDEXER}/api/session-offers?limit=100&miner={urllib.parse.quote(m['miner'])}", 15)
+    pre = _AHEAD.pop(m["miner"], None)
+    code, x = pre[1] if pre and time.time() - pre[0] < AHEAD_S else \
+        http_json(f"{OFFER_INDEXER}/api/session-offers?limit=100&miner={urllib.parse.quote(m['miner'])}", 15)
     if code != 200 or not isinstance(x, dict) or not isinstance(x.get("data"), list):
         return offer_still_live(m, rep)
     h = head_est()
@@ -3543,13 +3604,15 @@ def offer_ready_now(m, rep):
     rows = [r for r in (_slim_offer_row(r) for r in x["data"]) if r and to_dec(r["offer"].get("minEscrow")) is not None
             and to_dec(r["offer"]["minEscrow"]) <= Decimal(m["escrow"]) * UNIT]
     rows = [r for r in rows if model_slugs().get(str(r["offer"].get("modelHash") or "").lower()) == m["model"]]
-    info = best_offer(rows, m["miner"], offer_window_s())
+    info = best_offer(rows, m["miner"], offer_window_s(), asked=True)
     if info:
         m["offer_expiry"], m["offers_live"] = info.get("expiry"), info.get("n_fresh")
         if CUR_LAST[0] and (info.get("n_fresh") or 0) < 2:    # 余额只够开一次：抢输报价会白付手续费，只剩一份的不抢
             rep.add(f"  · {m['name']} 只剩一份报价，余额小先不抢，换下一个")
             return False
         return True
+    if not x["data"]:
+        offers_gone(m["miner"])
     rep.add(f"  · {m['name']} 现在没有能用的报价（刚被用掉，等它补发），换下一个")
     return False
 
@@ -3729,6 +3792,7 @@ def fetch_offer_rows(miner):
 MAILBOX_LIST = os.environ.get("FLOP_MAILBOX_LIST", "1") != "0"
 MAILBOX_LIST_S = 240          # 整份官方信箱全队缓存 4 分钟（只要还没过期的报价：约 47 页、压缩后 1.1 MB）
 MAILBOX_LIST_STALE_S = 1200   # 别人正在刷新、或这次没拉成时，旧的最多用这么久（过期的报价按区块号另外剔除）
+MAILBOX_QUICK_S = 15          # 隔这么久补一次最新发布的：隔得不久只补 1 页（100 份），隔了一分钟以上补 3 页。流量和以前 45 秒 3 页一样
 _MBL = {}
 _FRESH_ONE = [False]          # True = 这次要最新的：不看整份列表，直接到信箱查这一个矿工
 
@@ -3774,9 +3838,48 @@ def mailbox_list():
                 write_cache_json(path, d)
         if lockf is not None:
             lockf.close()
+    if d.get("by") and 0 <= age <= MAILBOX_LIST_S:
+        d = _mailbox_quick(path, d, load)
     by = d.get("by") if d.get("by") and 0 <= age <= MAILBOX_LIST_STALE_S else None
     _MBL.update(by=by, t=time.time(), age=age)
     return by
+
+
+def _mailbox_quick(path, d, load):
+    """12-31：整份清单 4 分钟才拉一次，热门矿工的新报价 3 分钟就被用掉一半，等看到早没了。清单是新发布的排前面，
+    所以每 MAILBOX_QUICK_S 秒只补最前面 3 页（约 70 KB），把新报价并进去。全队同一时间只有一个钱包补；没补成就用原来的。"""
+    old = lambda x: time.time() - max(float(x.get("at") or 0), float(x.get("q") or 0)) > MAILBOX_QUICK_S  # noqa: E731
+    try:
+        if not old(d):
+            return d
+        lockf = open(BASE_DIR / ".offer-mailbox.lock", "a+")
+    except (OSError, TypeError, ValueError):
+        return d
+    try:
+        if not _try_lock(lockf):
+            return d
+        d2, age = load()
+        if not d2.get("by") or not 0 <= age <= MAILBOX_LIST_S or not old(d2):
+            return d2 if d2.get("by") else d
+        d, base = d2, f"{OFFER_INDEXER}/api/session-offers?limit=100&offset="
+        gap = time.time() - max(float(d.get("at") or 0), float(d.get("q") or 0))
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            pages = [x["data"] for c, x in ex.map(lambda o: http_json(base + str(o), 12), (0, 100, 200) if gap > 60 else (0,)) if c == 200 and isinstance(x, dict) and isinstance(x.get("data"), list)]
+        by, sig = d["by"], lambda r: (str(r["offer"].get("expiry")), str(r["offer"].get("minEscrow")), r.get("publishedAt"))  # noqa: E731
+        for r in (_slim_offer_row(x) for p in pages for x in p):
+            if r:
+                have = by.setdefault(r["offer"]["miner"], [])
+                if sig(r) not in {sig(x) for x in have}:
+                    have.append(r)
+                    have.sort(key=lambda x: (to_dec(x["offer"].get("minEscrow")) or Decimal(0), -_int_or(x["offer"].get("expiry"))))
+                    del have[12:]
+        d = {**d, "q": time.time() if pages else time.time() - MAILBOX_QUICK_S / 2}
+        write_cache_json(path, d)
+        return d
+    except (OSError, TypeError, ValueError, KeyError):
+        return d
+    finally:
+        lockf.close()
 
 
 def _fetch_mailbox(old):
@@ -4109,6 +4212,9 @@ def reserve_for(balance, claims, settlements):
     CUR_LAST[0] = not CUR_TIGHT[0] and (last_chance_ok(_LAST_MULT[0], balance, CUR_MIN_ESCROW or MIN_ESCROW, claims, settlements)
                                         or (CUR_LIFE[0] is not None and 1 <= CUR_LIFE[0] <= LIFE_THIN and not CUR_SPEND_ALL
                                             and Decimal(balance) >= (CUR_MIN_ESCROW or MIN_ESCROW) + last_chance_reserve(_LAST_MULT[0])))      # 机会不多：退款那份预留用不上，多出来的用来够到更靠谱的矿工
+    if DUE[0] and _LAST_MULT[0]:
+        lr = last_chance_reserve(_LAST_MULT[0])
+        return lr, f"已经花够续领、又花过 5 以上：接着花能多领 2 倍，只留开通道手续费 {fmt(lr)}"
     if CUR_LAST[0]:
         lr = last_chance_reserve(_LAST_MULT[0])
         return lr, f"余额小、还欠续领花费：只留开通道手续费 {fmt(lr)}，先把续领那笔花出去"
@@ -4266,11 +4372,26 @@ def build_candidates(state, balance, settlements, rep):
     """筛出可用矿工，再按 FLOP_MINER_PICK 决定尝试顺序。筛选条件见 miner_filter（白名单/黑名单/隧道/押金/价格/成功率/结算数/报价新鲜度）。"""
     data = load_miners(rep)
     arm = fast_test_arm(balance)
+    BARE[0] = bare_arm(balance)
+    if BARE[0]:
+        arm = FAST[0] = "fast"
+        FAST_CAP[0] = Decimal(BARE[0]["top"]).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+        rep.add(f"  这一轮不带报价直接开长单：最长 {BARE[0]['window']} 块，押金最多 {fmt(FAST_CAP[0])}")
+        if BARE[0]["seat"]:
+            _s = seat_candidates(data, balance, state, rep)
+            if _s:
+                return _s
+            BARE[0] = None                 # 这会儿没有快到期的位子：照旧找有空位、有报价的
+            arm = fast_test_arm(balance)
     reset = failure_reset_at()
     fails = {k: v for k, v in (state.get("miner_failures") or {}).items()
              if not fee_ceiling_at(v) and not (reset and (parse_time(v) or reset) <= reset)}
     out, too_high, too_poor, cooling = [], 0, 0, 0
     rej = {}
+    if SESSION_VIA != "force" and mt_bin():          # 先量一遍全网合适的矿工（速率够的，约 600 家）哪家有空位，全队共用
+        _c = read_cache_json(BASE_DIR / "miner-caps.json", {})
+        _c = _c if isinstance(_c, dict) else {}
+        miner_rooms([m["miner"] for m in data.get("miners", []) if m.get("online") and isinstance(_c.get(m["miner"]), dict) and _int_or(_c[m["miner"]].get("eff")) >= FAST_MIN_RATE])
     for m in data.get("miners", []):
         if not m.get("online"):
             continue
@@ -4347,7 +4468,7 @@ def build_candidates(state, balance, settlements, rep):
                     picked.append({**c, "offer_min": info["min_escrow"], "model": info["model"], "escrow": esc,
                                    "p": p_success(c["miner"], info.get("rel")), "offer_expiry": info.get("expiry"),
                                    "indexer": info.get("indexer"), "free_slots": info.get("free_slots"),
-                                   "max_dur": info.get("max_dur"), "offer_turns": info.get("max_turns")})
+                                   "max_dur": info.get("max_dur"), "offer_turns": info.get("max_turns"), "offer_age": info.get("age_s")})
         _src = {}
         for x in picked:
             h = str(x.get("indexer") or OFFER_INDEXER).split("//")[-1]
@@ -4382,8 +4503,16 @@ def build_candidates(state, balance, settlements, rep):
         nf = sum(1 for c in out if is_fast(c))
         if arm == "fast":
             out, nf = fast_order(out)
-        out = [{**c, "arm": "grow" if GROW[0] else arm} for c in out]
+        out = [{**c, "arm": "bare" if c.get("bare") else "grow" if GROW[0] else arm} for c in out]
         rep.add(f"  高速矿工测试：这次分在“{'高速优先，押金最多 ' + fmt(FAST_CAP[0]) if arm == 'fast' else '照旧'}”组，候选里高速的 {nf} 个")
+    rooms = _ROOMS["n"] if SESSION_VIA != "force" and mt_bin() and time.time() - _ROOMS["at"] < ROOM_STALE_S else {}
+    if rooms:                  # 有空位的排前面；看着满的不试了（量不到的照旧试）
+        full = [c for c in out if rooms.get(c["miner"], 1) < 1]
+        out = [c for c in out if rooms.get(c["miner"], 1) >= 1]
+        rep.add(f"  链上空位：候选里 {len(out)} 家还有空位，{len(full)} 家占满了，这轮不试")
+        if full:
+            rej["链上占满"] = len(full)
+        ALL_FULL[0] = bool(full) and not out
     out = out[:MAX_CANDIDATES]
     rep.add(f"  候选矿工 {len(out)} 个（押金超过上限 {fmt(MAX_ESCROW)} 的 {too_high} 个，"
             f"余额不够的 {too_poor} 个，冷却中 {cooling} 个），选择方式：{how}")
@@ -4482,11 +4611,26 @@ MINER_BUSY_WAIT = {"MinerCapacityFullyReserved": 30 * 60, "OfferNonceUsed": 5 * 
 
 
 OPEN_GONE = {"used": ("OfferNonceUsed", 2 * 60, "报价刚被别人用掉"), "full": ("MinerCapacityFullyReserved", 5 * 60, "矿工满了"),
-             "no_cap": ("CalibrationUnavailable", 3600, "矿工的校准失效了"), "offer_expiring": (None, None, "报价快到期")}
+             "no_cap": ("CalibrationUnavailable", 3600, "矿工的校准失效了"), "offer_expiring": (None, None, "报价快到期"),
+             "seat_timeout": ("SeatGone", 90, "空位刚被别人占了，等不到"), "seat_no_cap": ("CalibrationUnavailable", 3600, "矿工的校准失效了"), "seat_policy": ("BareTooLong", 3600, "这家只接更短的单子"), "seat_rate": (None, None, "矿工的速率变高了，这笔押金不够"),
+             "seat_unread": (None, None, "占位记录读不到"), "seat_no_key": (None, None, "不知道这家的公钥"), "seat_err": (None, None, "链上读不到")}
 
 
 def _busy_file(miner):
     return BASE_DIR / ".miner-busy" / f"{re.sub(r'[^A-Za-z0-9]', '', str(miner))}.json"
+
+
+def outsiders_full(msg):
+    """12-31：矿工只给自己名单里的钱包留名额，名单外的满了：通道已经开了、手续费白付。一小时内全队都别再去这一台。"""
+    return "outside the list" in str(msg or "")
+
+
+def probe_pause(why):
+    """12-31：探活没通过、而且是矿工那边的原因：全队多少秒内不用再去问。连不上、超时可能只是这个钱包的线路，不算（返回 0）。"""
+    for k, sec in (("已退役", 6 * 3600), ("对不上", 3600), ("不是报价里的", 600), ("ready=false", 180)):
+        if k in str(why or ""):
+            return sec
+    return 0
 
 
 def mark_miner_busy(miner, kind, seconds=None):
@@ -4501,10 +4645,23 @@ def mark_miner_busy(miner, kind, seconds=None):
 
 
 def miner_busy(miner):
-    """这个矿工是否在“暂时用不了”的时间里。返回原因或 None。不联网。"""
-    d = _safe_json(_busy_file(miner), None)
+    """这个矿工是否在“暂时用不了”的时间里。返回原因或 None。不联网。
+    12-31：“容量已满”一标就是半小时，可位子几分钟就会空出来；标记之后又量过、量到有空位的，不算数。"""
+    p = _busy_file(miner)
+    d = _safe_json(p, None)
     until = parse_time(d.get("until")) if isinstance(d, dict) else None
-    return d.get("why") if until and now() < until else None
+    if not until or now() >= until:
+        return None
+    if d.get("why") == "MinerCapacityFullyReserved" and _ROOMS["n"].get(miner, 0) >= 1:
+        try:
+            if _ROOMS["at"] > p.stat().st_mtime + 2:
+                return None
+        except OSError:
+            pass
+    return d.get("why")
+
+
+_ROOMS = {"at": 0.0, "n": {}}                 # 最近一次量到的空位（miner_rooms）
 
 
 def try_miner_lock(miner, slots=1):
@@ -4519,6 +4676,85 @@ def try_miner_lock(miner, slots=1):
             return f, i + 1
         f.close()
     return None, 0
+
+
+SEAT_RUN_MAX = 4               # 同一个矿工上，这台电脑最多几个钱包一起做长单
+
+
+def seat_locks(m, n=1):
+    """等位子要拿的锁：[(文件, 什么时候放)]；有一把拿不到返回 None。"open" = 通道开成就放，"end" = 这一单结束才放。"""
+    a, _i = try_miner_lock(f"{m['miner']}_seat", n)
+    if not a:
+        return None
+    h, out = house_key(m.get("endpoint")), [(a, "open")]
+    ru = bare_rules().get(h) or {}
+    gd = max(_int_or(ru.get("good")), _int_or(ru.get("full")))
+    # 01-02：有的矿工让你做上百轮、最后不结算，第一条还没落账就又放进去好几条。
+    #   没结算过的同时只放 1 条，结算过 1–2 条的放 2 条，3–5 条的放 4 条；占到这一单落账为止
+    room = 1 if gd < 1 else 2 if gd < 3 else 4 if gd < 6 else 0
+    if h and room:
+        b, _i = try_miner_lock("house_" + re.sub(r"[^a-z]", "x", h)[:20] + hashlib.sha256(h.encode()).hexdigest()[:16].replace("0", "g"), room)
+        if not b:
+            for x in out:
+                x[0].close()
+            return None
+        out.append((b, "end"))
+    return out
+
+
+def seat_ready(c):
+    """这个候选现在去不去得了：把真正开单时要拿的锁（等位子、没做成过的家先派一个、同一矿工最多几个）都试拿一遍，马上放掉。"""
+    w = seat_locks(c, max(1, _int_or(c.get("free"))))
+    if w is None:
+        return False
+    f, _i = try_miner_lock(c["miner"], SEAT_RUN_MAX)
+    for x in w:
+        x[0].close()
+    if f:
+        f.close()
+    return bool(f)
+
+
+EMPTY_NEW_P = 0.1          # 没做成过的家的白空位，几成的机会去探一次
+
+
+def seat_pick(rows, k=6):
+    """从排好分的候选里挑这个钱包真去得了的，已经有人在等的不放进来。没做成过的家排最后：位子白白空着多半有原因，只在别的都去不了时十次放行一次去探路。"""
+    ru = bare_rules()
+
+    def unknown(c):
+        r = ru.get(house_key(c.get("endpoint"))) or {}
+        return not (_int_or(r.get("good")) + _int_or(r.get("full")) > _int_or(r.get("bad")))
+    known = any(_int_or((r or {}).get("good")) for r in ru.values() if isinstance(r, dict))      # 刚开始用、还没有一家做成过：都可以去试（每家同时只放一条）
+    out, try_new = [], RNG.random() < EMPTY_NEW_P
+    for _s, c in sorted(rows, key=lambda z: (unknown(z[1]), -z[0])):
+        if len(out) >= k or known and unknown(c) and (out or not try_new):
+            break
+        if seat_ready(c):
+            out.append(c)
+    return out
+
+
+def seat_unlock(waits, path, t0):
+    """后台看着：通道开成就把“等位子”的锁放掉。“这一家同时只放几条”的锁（end）不在这里放，这一单落账后主流程会全部关掉。"""
+    left, opened = [x for x in waits if x[1] != "end"], None
+    while left and time.time() - t0 < 6 * 3600:
+        time.sleep(3)
+        if all(x[0].closed for x in left):
+            return
+        try:
+            if path.stat().st_mtime < t0:
+                continue
+            s = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if s.get("open_tx_ok") and opened is None:
+            opened = time.time()
+        for x in list(left):
+            # 2027-01-01：有的矿工链上有空位、开了却不接（自己限了条数），几个钱包会接连撞上去。第 1 轮做完、或者开成 90 秒以后再放下一个来
+            if opened is not None and (_int_or(s.get("turns")) >= 1 or time.time() - opened >= 90) if x[1] == "open" else x[1] == "turns" and _int_or(s.get("turns")) >= 5:
+                x[0].close()
+                left.remove(x)
 
 
 def miner_lock_slots(m):
@@ -4871,6 +5107,15 @@ def _inference_flow(addr, state, settlements, rep):
             first_wait_mark(False)
         return True
 
+    def drop_slot():
+        """12-31：这家没开成、要接着找下一家的时候先把名额放掉（真要开时再拿）。以前一直占着，线路慢的电脑一找就是几分钟，50 个名额里有近 20 个空占。"""
+        if have_slot[0] and _SLOT[0] is not None:
+            try:
+                _SLOT[0].close()
+            except OSError:
+                pass
+            _SLOT[0], have_slot[0] = None, False
+
     _full = not scan_ticket(first, take=False)
     _cc = parse_time(state.get("ch_checked"))
     _cc_new = bool(_cc) and timedelta(0) <= now() - _cc < timedelta(seconds=CH_CHECK_S)
@@ -4886,14 +5131,18 @@ def _inference_flow(addr, state, settlements, rep):
     if open_ch is None:
         rep.add("推理：读不到通道列表，为避免同时开两条通道，本轮不推理")
         return False
+    SIDE_IDS[0] = frozenset()
     if open_ch:
         open_ch = reclaim_channels(addr, open_ch, rep)
     stuck = [c for c in open_ch if channel_stuck(c)]
     live = [c for c in open_ch if not channel_stuck(c)]
     if live:
         ids = "、".join(f"{c.get('channel_id')}（{ch_state(c)}）" for c in live)
-        rep.add(f"推理：还有进行中的通道 {ids}，等它结算或退款后再开新通道")
-        return False
+        if not side_ok(_status_balance(), len(live)):
+            rep.add(f"推理：还有进行中的通道 {ids}，等它结算或退款后再开新通道")
+            return False
+        SIDE_IDS[0] = frozenset(str(c.get("channel_id") or "").lower() for c in live)
+        rep.add(f"  上一单留下的通道 {ids} 还没到期，押金到期会自动退；余额还多，先接着开下一单")
     if stuck:
         locked = sum((raw_to_flop(c.get("_escrow_raw") or c.get("escrow")) or Decimal(0)) for c in stuck)
         rep.add(f"  ⚠ 有 {len(stuck)} 条通道已过期但还没回收（{'、'.join(str(c.get('channel_id')) for c in stuck)}），"
@@ -4965,8 +5214,12 @@ def _inference_flow(addr, state, settlements, rep):
         return False
 
     _tw, _tf = tip_market()
-    if _tf is not None and _tf >= tip_cfg()["max"]:
-        retry_later(state, rep, f"链上拥堵：现在开通道要付 {fmt(_tf)} 以上的小费才进得去，超过上限 {fmt(tip_cfg()['max'])}，先不开（没花钱）", RNG.randint(400, 900))
+    _tc = tip_cfg()
+    _tcap = _tc["max"]
+    if _tf is not None and _tf >= _tc["max"] and tip_look():
+        _tw, _tf = tip_market()
+    if _tf is not None and _tf >= _tcap:
+        retry_later(state, rep, f"链上拥堵：现在开通道要付 {fmt(_tf)} 以上的小费才进得去，超过上限 {fmt(_tcap)}，先不开（没花钱）", RNG.randint(150, 400))
         return False
     _t_scan = time.time()
     cands = build_candidates(state, balance, settlements, rep)
@@ -4988,6 +5241,10 @@ def _inference_flow(addr, state, settlements, rep):
             state.pop("no_cand_since", None)
             retry_later(state, rep, f"保命：余额只够再试 {life} 次，这会儿没有够靠谱的矿工，先等等", RNG.randint(900, 1800))
             return False
+    if not cands and ALL_FULL[0]:
+        state.pop("no_cand_since", None)
+        retry_later(state, rep, "合适的矿工现在都占满了，等空位", RNG.randint(100, 240))
+        return False
     if not cands:
         state.setdefault("no_cand_since", iso(now()))
         retry_later(state, rep, "没有可用的候选矿工（索引不可用、都在冷却、押金过高或余额不够）")
@@ -5006,30 +5263,56 @@ def _inference_flow(addr, state, settlements, rep):
     # 手续费倍数高（> GAS_NORMAL_MAX）时被“容量已满”拒一次就白付约 0.0116 × 倍数 FLOP：所有钱包都先查；查不了照常开（余额紧的除外）
     cap_gas = CAPACITY_CHECK != "0" and bool(mult) and Decimal(mult) > GAS_NORMAL_MAX
     cap_check = cap_tight or cap_gas
-    for m in cands:
+    for _ci, m in enumerate(cands):
         if fails + paid >= (1 if life is not None and life <= LIFE_THIN else MAX_FAIL_PER_RUN):
             break           # 失败 + 白付手续费的拒绝，每轮合计最多 MAX_FAIL_PER_RUN 次
         if CUR_LEFTOVER[0] and fails + busy >= LEFTOVER_ATTEMPTS:
             break           # 零头推理每轮最多试 LEFTOVER_ATTEMPTS 个矿工
-        if not offer_ready_now(m, rep):
+        seat = "seat" in m
+        if seat and _ci >= 4:
+            break
+        bw = None if seat else miner_busy(m["miner"])
+        if bw:              # 12-31：先看标记再去问报价、探活。以前问完才看，一轮要为十几家早就标记过的白等十几秒
+            busy += 1
+            rep.add(f"  · {m['name']} 刚被别的钱包标记为暂时用不了（{bw}），跳过")
+            continue
+        if not seat:
+            ask_ahead(cands[_ci:_ci + AHEAD_N])
+        if not seat and not offer_ready_now(m, rep):
             continue
         alive, why = probe_ready(m["endpoint"], m["miner"], m["model"])
+        alive = alive or (seat and "ready=false" in str(why))      # 占满的矿工会报 ready=false，等的就是它空出来
         if not alive:
+            sec = probe_pause(why)
+            if sec:
+                mark_miner_busy(m["miner"], "矿工自己说接不了单", sec)
             rep.add(f"  · {m['name']} 探活没通过（{why}），跳过，没开通道")
             continue
-        nslot = miner_lock_slots(m)
+        nslot = max(1, _int_or(m.get("free"))) if seat else miner_lock_slots(m)       # 等一个位子的只派一个钱包去等
+        waits = []
+        if seat:
+            # 12-31：长单一做几小时。以前谁在这家做着，别的钱包就不能来等下一个位子（一小时跳过上千次）。
+            # 现在“等位子”单独一把锁，开成就放；同一个矿工上最多 SEAT_RUN_MAX 个钱包一起做。没做成过的家先只派一个去探，接上了再放
+            waits = seat_locks(m, nslot)
+            if waits is None:
+                busy += 1
+                rep.add(f"  · {m['name']} 已有其他钱包正在用，跳过（在等这个位子，或者这一家还没做成过、先看前一个的结果）")
+                continue
+            nslot = SEAT_RUN_MAX
         lockf, lslot = try_miner_lock(m["miner"], nslot)
         if not lockf:
             busy += 1
+            for x in waits:
+                x[0].close()
             rep.add(f"  · {m['name']} 已有{'其他钱包' if nslot == 1 else f' {nslot} 个钱包'}正在用，跳过（避免报价 nonce 撞车）")
             continue
-        bw = miner_busy(m["miner"])
+        bw = None if seat else miner_busy(m["miner"])
         if bw:   # 选候选之后别的钱包刚标记它暂时用不了（容量满、校准失效…）：开通道会白付手续费
             lockf.close()
             busy += 1
             rep.add(f"  · {m['name']} 刚被别的钱包标记为暂时用不了（{bw}），跳过")
             continue
-        fits, cwhy, lapse_s = miner_capacity(m["miner"]) if cap_check else (None, "", None)
+        fits, cwhy, lapse_s = miner_capacity(m["miner"]) if cap_check and not seat else (None, "" if not seat else "unsupported", None)
         if cap_tight and fits is None and cwhy != "unsupported":
             # 余额紧的钱包查不了（多半是这个 IP 的 RPC 正在限流 / 连不上）：白付一次手续费就可能再也开不起续领那一笔，这轮先不冒险
             lockf.close()
@@ -5046,7 +5329,7 @@ def _inference_flow(addr, state, settlements, rep):
             m2 = fee_gate(state, rep, live=True)   # 开通道前实时再查一次
             if m2 is None:
                 return False
-            if m2 and (last_chance_reserve(m2) if CUR_LAST[0] else tight_reserve(m2) if CUR_TIGHT[0] and Decimal(m2) <= TIGHT_MAX_MULT else fee_reserve(m2)) > balance - m["escrow"]:
+            if m2 and (last_chance_reserve(m2) if CUR_LAST[0] or DUE[0] else tight_reserve(m2) if CUR_TIGHT[0] and Decimal(m2) <= TIGHT_MAX_MULT else fee_reserve(m2)) > balance - m["escrow"]:
                 retry_later(state, rep, f"链上手续费倍数涨到 {m2:.1f}，托管 {fmt(m['escrow'])} 后剩下的余额不够付手续费，先不开通道",
                             FEE_HIGH_WAIT_S)
                 return False
@@ -5054,9 +5337,15 @@ def _inference_flow(addr, state, settlements, rep):
                 return False
             rep.add(f"  · {m['name']} 在线（{why}），开通道：托管 {fmt(m['escrow'])} FLOP，模型 {m['model']}"
                     + (f"（按需报价，第 {lslot} 个同时用这个矿工的钱包）" if lslot > 1 else ""))
+            if waits:
+                threading.Thread(target=seat_unlock, args=(waits, WORKDIR / "mt-stats.json", time.time()), daemon=True).start()
             result = run_session(addr, m, settlements, rep, state, prompts)
         finally:
             lockf.close()
+            for x in waits:
+                x[0].close()
+        if result != "ok":
+            drop_slot()
         if result == "skip":
             # 余额读不到或不够，不是矿工的问题：不记失败、不冷却矿工，本轮停止
             rep.add("推理：余额异常，本轮停止，不计入矿工失败")
@@ -5097,12 +5386,12 @@ def _inference_flow(addr, state, settlements, rep):
             return True
         if result == "unknown":
             retry_later(state, rep, "这次结果未知（RPC 慢、交易可能稍后才上链，或浏览器读不到结算状态；不算矿工失败），"
-                                    "先不开新通道，之后几轮会核对")
+                                    "先不开新通道，之后几轮会核对", RNG.randint(150, 270) if side_ok(_status_balance()) else None)
             return False
         fails += 1
         state.setdefault("miner_failures", {})[m["miner"]] = iso(now())
         if result == "channel_open":
-            retry_later(state, rep, "失败后通道仍未关闭，先不开新通道")
+            retry_later(state, rep, "失败后通道仍未关闭，先不开新通道", RNG.randint(60, 150) if side_ok(_status_balance()) else None)
             return False
     if life is not None and life <= LIFE_THIN and fails + paid:
         retry_later(state, rep, f"保命：余额不多，这次没做成（白付了手续费），歇一阵再试，免得赶上矿工或链上出问题时连着亏", RNG.randint(2700, 5400) if fails else RNG.randint(600, 1200))
@@ -5261,6 +5550,20 @@ def mt_bin():
     return out
 
 
+NODE_SLIM = ["--optimize-for-size", "--max-semi-space-size=2", "--expose-gc"]
+
+
+def node_slim_arm():
+    """12-31：让推理进程少占内存（默认关）。Node 看电脑内存大就不急着回收，一个推理占 290–330 MB，真正在用的不到一半；加上这几个参数就会及时回收。
+    mt-overrides.json 写 "node_slim": 1.0 = 全部用，0.5 = 随机一半（分组记在 settlements 的 mt.slim），没写 = 和以前一样。"""
+    ov = read_cache_json(BASE_DIR / "mt-overrides.json", {})
+    try:
+        share = float(ov.get("node_slim") or 0) if isinstance(ov, dict) else 0.0
+    except (TypeError, ValueError):
+        share = 0.0
+    return share > 0 and RNG.random() < share
+
+
 MT_QUESTIONS = [
     "第 {a} 条帖子说的主要是什么？用一句话回答。", "第 {a} 条和第 {b} 条帖子的情绪分别是正面、负面还是中性？",
     "从第 {a} 到第 {b} 条里，哪一条最像广告？只回答编号。", "把第 {a} 条帖子翻译成英文，一句话。",
@@ -5371,13 +5674,13 @@ TIP_MAX = Decimal("0.2")        # 小费再高也不超过这个数
 
 
 OPEN_ERA = int(os.environ.get("FLOP_OPEN_ERA", "16"))      # 开通道交易的有效期（区块，约 30 秒）；0 = 用官方默认的 512（约 17 分钟）。12-30：32 → 16，没进区块就在原地重交（flop_multiturn.mjs 的 open_tries）
-TIP_HARD_MAX = Decimal("1")    # 自动跟价时，tip_max 写得再高也不超过这个数
-TIP_DEF, TIP_MAX_DEF = Decimal("0.06"), Decimal("0.2")      # 12-25：没写 mt-overrides.json 也自动跟价；读不到行情时先付 0.06，最多 0.2
+TIP_HARD_MAX = Decimal("1.5")  # 自动跟价时，tip_max 写得再高也不超过这个数
+TIP_DEF, TIP_MAX_DEF = Decimal("0.2"), Decimal("0.3")      # 没写 mt-overrides.json 也自动跟价；读不到行情时先付 0.2，最多 0.3
 TIP_EVERY_S = 300              # 行情（最近区块里开通道付多少小费才进得去）多久看一次
 
 
 def tip_cfg():
-    """mt-overrides.json 里和小费有关的设置：{"tip": 0.06, "tip_share": 1.0, "tip_auto": true, "tip_max": 0.2, "tip_min": 0.03}。
+    """mt-overrides.json 里和小费有关的设置：{"tip": 0.2, "tip_share": 1.0, "tip_auto": true, "tip_max": 0.3, "tip_min": 0.03}。
     tip_auto = 自动跟价：按行情（不超过链上封顶线）在 tip_min 和 tip_max 之间定，没有行情时先付 tip。默认开；
     写 "tip_auto": false 就固定付 tip（不写 tip = 不付），写 "tip": 0 就完全不付。"""
     ov = read_cache_json(BASE_DIR / "mt-overrides.json", {})
@@ -5396,11 +5699,22 @@ def tip_cap(d, kind="open"):
     return float(v) if isinstance(v, (int, float)) and 0 < v < 1 else 0.0
 
 
+def live_cap(d, now_ms):
+    """12-31：封顶线现在算不算数（和 flop_multiturn.mjs 的 liveCap 一样）：最近满的区块里，连付得最少的那批都高过它 1.25 倍 = 封顶不存在，返回 0。"""
+    cap = tip_cap(d)
+    a = sorted(float(x[1]) for x in [x for x in d.get("s") or [] if x[2] and 0 <= now_ms - x[0] < 20 * 60000][-9:]) if cap else []
+    return 0.0 if len(a) >= 2 and (a[(len(a) - 1) // 2] + a[len(a) // 2]) / 2 > cap * 1.25 else cap
+
+
 def reclaim_tip():
-    """回收押金付多少小费：封顶线不一样，按开通道的比例换算。"""
+    """回收押金付多少小费：封顶线不一样，按开通道的比例换算。没有封顶的时候不用抢先，够进块就行。"""
     t, d = tip_reserve(), read_cache_json(BASE_DIR / "tip-market.json", {})
+    d = d if isinstance(d, dict) else {}
+    fl = tip_market()[1] if t else None
+    if t and fl and fl > 0 and tip_cap(d) and not live_cap(d, time.time() * 1000):
+        t = min(t, fl * Decimal("1.5") + Decimal("0.005"))
     a, b = tip_cap(d), tip_cap(d, "timeout")
-    return min(t * Decimal(str(round(b / a, 4) if a and b else 1.2)), tip_cfg()["max"]).quantize(Decimal("0.0001"), rounding=ROUND_UP) if t else t
+    return min(t * Decimal(str(round(b / a, 4) if a and b else 1.2)), tip_cfg()["max"], Decimal("0.3")).quantize(Decimal("0.0001"), rounding=ROUND_UP) if t else t
 
 
 def tip_market():
@@ -5417,10 +5731,14 @@ def tip_market():
         s, n10, n20 = near_("s", 40), near_("s", 10), near_("s", 20)
         if not n20:
             return None, None
-        floor = max(med([x[1] for x in n10]) if n10 else 0.0, med([x[1] for x in s]))
-        cap = tip_cap(d)
+        a = sorted(x[1] for x in (n10 if len(n10) >= 3 else s))
+        floor = float(a[(len(a) - 1) // 4])                      # 12-31：看偏低的四分之一（和 flop_multiturn.mjs 的 low 一样）：16 块内有几块进得去就行
+        cap = live_cap(d, now_)
         floor = min(floor, cap) if cap else floor
         want = max(float(c["min"]), floor * 1.35 + 0.005)
+        hi = [x[4] for x in n10 if len(x) > 4 and x[4] > 0] if not cap and tip_cap(d) else []
+        if hi:
+            want = max(want, med(hi) * 1.02)                 # 没有封顶：先到先得，跟多数抢到的人付一样多
         miss, hit = near_("miss", 8), near_("hit", 8)
         if len(miss) >= 3 and len(miss) > len(hit):
             want = max(want, med([x[1] for x in miss]) * 1.5)
@@ -5428,6 +5746,70 @@ def tip_market():
         return Decimal(str(round(want, 4))), Decimal(str(round(floor, 4)))
     except (TypeError, ValueError, IndexError, KeyError):
         return None, None
+
+
+TIP_LOOK_S = 60                # 行情高过上限时，全队隔这么久看一次最新区块
+
+
+def block_tips(xs):
+    """一个区块里的签名交易各付了多少小费：(开通道的, 全部的, 总字节)。不用元数据：签名交易的格式固定，小费在序号后面。
+    开通道 = 103 号模块的 52 号（openChannelWithProfiledOffer）；链升级后编号变了就认不出来，调用方改看全部交易。"""
+    def num(b, i):
+        m = b[i] & 3
+        if m == 3:
+            n = (b[i] >> 2) + 4
+            return int.from_bytes(b[i + 1:i + 1 + n], "little"), i + 1 + n
+        n = 1 << m
+        return int.from_bytes(b[i:i + n], "little") >> 2, i + n
+    opens, every, size = [], [], 0
+    for x in xs:
+        try:
+            b = bytes.fromhex(x[2:])
+            size += len(b)
+            _, i = num(b, 0)
+            if not b[i] & 0x80 or b[i + 1] != 0:
+                continue
+            i += 34                                       # 版本 1 + 地址 33
+            i += 1 + (64 if b[i] < 2 else 65)             # 签名
+            i += 2 if b[i] else 1                         # 有效期
+            _, i = num(b, i)                              # 序号
+            tip, i = num(b, i)
+        except (ValueError, IndexError, TypeError):
+            continue
+        every.append(tip / 1e18)
+        if b[i + 1:i + 3] == bytes((103, 52)):
+            opens.append(tip / 1e18)
+    return opens, every, size
+
+
+def tip_look():
+    """12-31：行情以前只在真去开通道时才更新。一高过上限，全队都停下来，就没人去更新，一阵子的高价会让整台电脑白停十分钟以上。
+    现在停着的时候每分钟由一个钱包读一次最新区块（约 300 KB），记进行情。看过了返回 True，不用看或看不成返回 False。"""
+    p = BASE_DIR / "tip-market.json"
+    try:
+        d = read_cache_json(p, {})
+        if not isinstance(d, dict) or time.time() - float(d.get("at") or 0) / 1000 < TIP_LOOK_S:
+            return False
+        with open(BASE_DIR / ".tip-look.lock", "a+") as lockf:
+            q = BASE_DIR / ".tip-look"
+            if not _try_lock(lockf) or (q.exists() and 0 <= time.time() - q.stat().st_mtime < TIP_LOOK_S):
+                return False
+            q.touch()
+            _, r = _rpc_post({"jsonrpc": "2.0", "id": 1, "method": "chain_getBlock", "params": []}, 25)
+            opens, every, size = block_tips(r["result"]["block"]["extrinsics"])
+            if not every:
+                return False
+            a, t = sorted(opens if len(opens) >= 3 else every), int(time.time() * 1000)
+            full = size >= 80_000
+            row = [t, round(a[1 if len(a) >= 8 else 0], 4) if full else 0, int(full), len(opens), round(a[int((len(a) - 1) * 0.7)], 4) if full and opens else 0]
+            d = read_cache_json(p, {})
+            d = d if isinstance(d, dict) else {}
+            d["s"] = [x for x in d.get("s") or [] if t - x[0] < 3600_000][-59:] + [row]
+            d["at"] = t
+            write_cache_json(p, d)
+            return True
+    except (OSError, TypeError, ValueError, KeyError, IndexError, AttributeError):
+        return False
 
 
 def tip_reserve():
@@ -5471,7 +5853,7 @@ def mt_summary(mts):
     if not mts:
         return None
     out = {k: mts.get(k) for k in ("turns", "gn", "target_gn", "cap", "stop", "error", "seconds")}
-    for k in ("max_duration", "usable_blocks", "wait_s", "rpc_retries", "block_s", "v", "h2", "ack_retries", "busy_waits", "first_tries", "ab", "tip", "tip_floor", "era", "open_via", "open_dead", "open_s", "open_tx_ok", "open_tries", "open_quit", "fix", "ev", "ev_pause", "close"):
+    for k in ("max_duration", "usable_blocks", "wait_s", "rpc_retries", "block_s", "v", "h2", "ack_retries", "busy_waits", "first_tries", "ab", "tip", "tip_floor", "era", "open_via", "open_dead", "open_s", "open_tx_ok", "open_tries", "slim", "mb", "seat", "paced_s", "reack", "offers_n", "offers_open", "offers_wait", "offers_net", "open_quit", "fix", "ev", "ev_pause", "close"):
         if mts.get(k) is not None:
             out[k] = mts.get(k)
     ts = sorted(float(x) for x in (mts.get("per_turn_s") or []) if isinstance(x, (int, float)))
@@ -5486,7 +5868,7 @@ def mt_summary(mts):
     return out
 
 
-def miner_caps(miners):
+def miner_caps(miners, max_age=None):
     """每条通道能用的速率（每个区块多少 G_n）：{地址: 速率}。= min(矿工自己设的每通道速率 minerCapacityReservationRate, 校准总算力
     benchmarkBurstCaps)；没设速率的 = 总算力；校准过期或没有记录是 0。全队缓存 miner-caps.json 6 小时，没缓存的一次
     state_queryStorageAt 批量查（两个都是 Blake2_128Concat）。查不了返回 None。"""
@@ -5497,7 +5879,7 @@ def miner_caps(miners):
     for m in set(miners):
         e = d.get(m)
         try:
-            fresh = isinstance(e, dict) and "eff" in e and 0 <= t - float(e.get("at") or 0) < MINER_CAPS_S
+            fresh = isinstance(e, dict) and "eff" in e and 0 <= t - float(e.get("at") or 0) < (max_age or MINER_CAPS_S)
         except (TypeError, ValueError):
             fresh = False
         if fresh:
@@ -5575,6 +5957,429 @@ def is_long_offer(c):
     return _int_or(c.get("max_dur")) >= LONG_MIN_BLOCKS and _int_or(c.get("offer_turns")) >= 20
 
 
+RESV_STORAGE_PREFIX = "130ba67ef498736437f36679a246a754b9293717e522de6a6ee9f47d28822524"   # twox128(ComputeChannel)+twox128(MinerCapacityReservations)
+ALL_FULL = [False]             # 这一轮：有合适的矿工，但都占满了
+ROOM_S, ROOM_STALE_S = 20, 90  # 全队隔这么久量一次矿工空位；别人正在量时，90 秒内的旧结果先用着
+
+
+def miner_rooms(miners):
+    """12-31：这些矿工大概还空着几个位子：{地址: 几个}。全网好一点的矿工 95% 的位子都占着（一占几小时），以前一家一家上链查，一轮下来十几家全是满的。
+    每个位子在链上占 44 字节，所以只问“这家的占位记录有多大”，不用下载内容：100 家一次请求、回来不到 1 KB。总位子 = 总算力 ÷ 每通道速率。
+    已经过期、还没清掉的也算在里面，所以偏保守；开通道前照旧上链细查。量不了返回 {}，和以前一样。"""
+    path = BASE_DIR / "miner-rooms.json"
+
+    def load():
+        d = read_cache_json(path, {})
+        try:
+            return (d, time.time() - float(d["at"])) if isinstance(d.get("n"), dict) else ({}, 1e9)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return {}, 1e9
+    try:
+        d, age = load()
+        if not 0 <= age < ROOM_S:
+            with open(BASE_DIR / ".miner-rooms.lock", "a+") as lockf:
+                if _try_lock(lockf):
+                    d, age = load()
+                    if not 0 <= age < ROOM_S:
+                        n, L = {}, sorted(set(miners))
+                        for i in range(0, len(L), 100):
+                            ch = [(m, ss58_pubkey(m)) for m in L[i:i + 100]]
+                            _, r = _rpc_post([{"jsonrpc": "2.0", "id": k, "method": "state_getStorageSize",
+                                               "params": ["0x" + RESV_STORAGE_PREFIX + hashlib.blake2b(pk, digest_size=16).hexdigest() + pk.hex()]} for k, (_m, pk) in enumerate(ch) if pk], 25)
+                            for e in r if isinstance(r, list) else []:
+                                if isinstance(e, dict) and "error" not in e and isinstance(e.get("id"), int):
+                                    n[ch[e["id"]][0]] = max(0, (_int_or(e.get("result")) - 1) // 44)
+                        if len(n) >= 0.5 * len(L):
+                            d, age = {"at": time.time(), "n": n}, 0.0
+                            write_cache_json(path, d)
+        if not d or not 0 <= age < ROOM_STALE_S:
+            return {}
+        caps = read_cache_json(BASE_DIR / "miner-caps.json", {})
+        out = {}
+        for m in miners:
+            e = caps.get(m) if isinstance(caps, dict) else None
+            if m in d["n"] and isinstance(e, dict) and _int_or(e.get("rate")) > 0:
+                out[m] = min(64, _int_or(e.get("cap")) // _int_or(e.get("rate"))) - d["n"][m]
+        _ROOMS.update(at=float(d["at"]), n=out)
+        return out
+    except (OSError, TypeError, ValueError, KeyError, IndexError):
+        return {}
+
+
+BARE = [None]                  # 这一轮不带报价直接开：{"window": 最长多少块, "top": 押金上限}；None = 照旧
+BARE_TARIFF = 4.1336e-8        # 链上 unconsentedReservationTariff：不带报价时，每 G 最少押多少 FLOP（正常单价 2e-8 的两倍多）
+BARE_MAX_BLOCKS = 14_388       # 链上 maxUnconsentedSessionBlocks 是 14,400，留一点
+BARE_MIN_BLOCKS, BARE_MARGIN = 3600, 700   # 太短不划算；结尾留给结算的区块
+
+
+def bare_arm(balance):
+    """12-31：不带报价直接开长单（官方 SDK 的 bare open）。签名报价一挂出来就被抢，名额一多半空着；直接开只要矿工有空位，一单几小时、几个凭证。
+    mt-overrides.json 写 {"bare_share": 0.1, "bare_window": 7200, "bare_escrow": 15, "bare_min": 20, "bare_wallets": ["w001"]}：余额到 bare_min（默认 20）的钱包按比例抽，
+    bare_wallets 不写 = 都可以。单次押金不超过 MAX_ESCROW，也不超过余额的三分之一。没写、没抽中返回 None，和以前一样。"""
+    ov = read_cache_json(BASE_DIR / "mt-overrides.json", {})
+    ov = ov if isinstance(ov, dict) else {}
+    try:
+        win = ov.get("bare_window") or 7200              # 可以写几个时长，每次随机用一个
+        least = Decimal(str(ov.get("bare_min") or 20))
+        share, win, top = float(ov.get("bare_share") or 0), int(RNG.choice(win) if isinstance(win, list) and win else win), Decimal(str(ov.get("bare_escrow") or 15))
+    except (TypeError, ValueError, InvalidOperation):
+        return None
+    only = ov.get("bare_wallets")
+    if share <= 0 or balance is None or balance < least or URGENT[0] or CUR_LAST[0] or not CUR_SPEND_ALL or not mt_bin() or SESSION_VIA == "force" \
+            or (isinstance(only, list) and wallet_name(WORKDIR) not in only) or RNG.random() >= share:
+        return None
+    return {"window": max(BARE_MIN_BLOCKS, min(win, BARE_MAX_BLOCKS)), "top": min(top, MAX_ESCROW, balance / 3), "seat": ov.get("bare_seat") is not False,
+            "good": min(_int_or(ov.get("bare_window_good")), BARE_MAX_BLOCKS)}
+
+
+LAPSE_S = 1500                 # 占位到期表多久重拉一次（每家几 KB，几百家约 2 MB；开了以后到期时间不会变，旧一点也能用）
+SEAT_RATE = (11500, 65000)     # 只等这个速率的矿工
+BARE_FLOOR = 6.0              # 不带报价时最少押多少：很多家自己定了 5–6 FLOP 的最低押金，低于它开了也不接
+SEAT_ETA = 240                # 最多等几秒后到期的位子
+SEAT_USED = 0.6               # 只等占用到六成以上的矿工（和同一家的中位数）
+SEAT_BLOCK_S = 2.1             # 读不到实测值时按一块 2.1 秒（12-31 是 1.7，01-01 量到 2.1–2.2）
+_BLOCK_S = {}
+_TS_NOW_KEY = "0xf0c365c3cf59d671eb72da0e7a4113c49f1f0515f462cdcf84e0f1d6045dfcbb"      # timestamp.now
+
+
+def block_s():
+    """现在一块几秒：拿最近 600 块头尾两个区块的时间实测，全队共用一份、记 10 分钟（4 个小请求）。读不到用上次量的，都没有按 SEAT_BLOCK_S。
+    01-01：以前写死 1.72，链慢到 2.1 以后，“还有多久空出来”都估早了两成：等位子的钱包到早了、没等到就超时，自己的单子要结束时也没人接。"""
+    if "v" in _BLOCK_S:
+        return _BLOCK_S["v"]
+    path, t, v = BASE_DIR / "block-time.json", time.time(), None
+    d = read_cache_json(path, {})
+    d = d if isinstance(d, dict) else {}
+    try:
+        old = float(d.get("s") or 0)
+        old = old if 1.0 <= old <= 6.0 and 0 <= t - float(d.get("at") or 0) < 6 * 3600 else None
+        if old and t - float(d["at"]) < 600:
+            v = old
+    except (TypeError, ValueError):
+        old = None
+    if v is None:
+        h = head_est()
+        try:
+            ts = []
+            for n in (h - 30, h - 630):
+                _, r = _rpc_post({"jsonrpc": "2.0", "id": 1, "method": "chain_getBlockHash", "params": [n]}, 15)
+                _, r = _rpc_post({"jsonrpc": "2.0", "id": 1, "method": "state_getStorage", "params": [_TS_NOW_KEY, r["result"]]}, 15)
+                ts.append(int.from_bytes(bytes.fromhex(r["result"][2:18]), "little"))
+            x = (ts[0] - ts[1]) / 600 / 1000
+            if 1.0 <= x <= 6.0:
+                v = round(x, 3)
+                write_cache_json(path, {"s": v, "at": t})
+        except (TypeError, KeyError, ValueError, AttributeError):
+            pass
+    _BLOCK_S["v"] = v or old or SEAT_BLOCK_S
+    return _BLOCK_S["v"]
+
+
+def resv_fetch(L):
+    """现在就去链上读这些矿工的占位：({地址: [[到期区块, 速率], …]}, 读成了几批)。"""
+    new, okn = {}, 0
+    for i in range(0, len(L), 60):
+        ch = {}
+        for m in L[i:i + 60]:
+            pk = ss58_pubkey(m)
+            if pk:
+                ch["0x" + RESV_STORAGE_PREFIX + hashlib.blake2b(pk, digest_size=16).hexdigest() + pk.hex()] = m
+        _, r = _rpc_post({"jsonrpc": "2.0", "id": 1, "method": "state_queryStorageAt", "params": [list(ch)]}, 40)
+        blks = r.get("result") if isinstance(r, dict) else None
+        if not isinstance(blks, list):
+            continue
+        okn += 1
+        for b in blks:
+            for kv in b.get("changes") or []:
+                m = ch.get(str(kv[0]).lower())
+                if m:
+                    new[m] = resv_decode(kv[1])
+    return new, okn
+
+
+def miner_lapses(miners):
+    """这些矿工现有的占位各在哪个区块到期：{地址: [(到期区块, 速率), …]}。全队共用一份；拉不到返回 {}（或者旧的）。"""
+    path = BASE_DIR / "miner-lapses.json"
+
+    def load():
+        d = read_cache_json(path, {})
+        try:
+            return (d["by"], time.time() - float(d["at"])) if isinstance(d.get("by"), dict) else ({}, 1e9)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return {}, 1e9
+    by, age = load()
+    if 0 <= age < LAPSE_S:
+        return by
+    try:
+        with open(BASE_DIR / ".miner-lapses.lock", "a+") as lockf:
+            if not _try_lock(lockf):
+                return by if 0 <= age < 4 * LAPSE_S else {}
+            by, age = load()
+            if 0 <= age < LAPSE_S:
+                return by
+            L = sorted(set(miners))
+            new, okn = resv_fetch(L)
+            if okn and len(new) >= 0.4 * len(L):
+                write_cache_json(path, {"at": time.time(), "by": new})
+                return new
+            return by if 0 <= age < 4 * LAPSE_S else {}
+    except (OSError, TypeError, ValueError, KeyError, IndexError, AttributeError):
+        return by if 0 <= age < 4 * LAPSE_S else {}
+
+
+def resv_decode(h):
+    """Vec<{通道 32 字节, 速率 u64, 到期区块 u32}> → [[到期区块, 速率], …]，按到期先后。"""
+    b = bytes.fromhex(h[2:]) if isinstance(h, str) and len(h) > 2 else b""
+    if not b:
+        return []
+    k = b[0] & 3
+    n, i = (b[0] >> 2, 1) if k == 0 else (int.from_bytes(b[:2], "little") >> 2, 2)
+    out = []
+    for _ in range(n):
+        e = b[i:i + 44]
+        if len(e) < 44:
+            break
+        out.append([int.from_bytes(e[40:44], "little"), int.from_bytes(e[32:40], "little")])
+        i += 44
+    return sorted(out)
+
+
+def seat_eta(lap, cap, rate, head):
+    """这家还要多少秒才有一个空位：现在就有 = 0；看不出来 = None。"""
+    live = [x for x in lap if x[0] > head]
+    used = sum(x[1] for x in live)
+    if used + rate <= cap and len(live) < 64:
+        return 0
+    for x in live:                       # 按到期先后一个个放出来，直到放得下我们这一条
+        used -= x[1]
+        if used + rate <= cap:
+            return max(0.0, (x[0] - head) * block_s())
+    return None
+
+
+def seat_candidates(data, balance, state, rep):
+    """12-31：好矿工的位子 99% 被别人几小时的长单占着，短单根本轮不到。位子到期的区块是链上写明的：
+    挑一家几分钟内有位子到期的好矿工，先把推理进程准备好，到点就开（flop_multiturn.mjs waitSeat），占住以后做几个小时。返回候选（按先后），没有返回 []。"""
+    caps = read_cache_json(BASE_DIR / "miner-caps.json", {})
+    caps = caps if isinstance(caps, dict) else {}
+    fails, good = state.get("miner_failures") or {}, []
+    for m in data.get("miners", []):
+        a, e = m.get("miner"), caps.get(m.get("miner"))
+        rate, cap = (_int_or(e.get("rate")), _int_or(e.get("cap"))) if isinstance(e, dict) else (0, 0)
+        if not a or not m.get("endpoint") or not m.get("model") or not SEAT_RATE[0] <= rate <= SEAT_RATE[1] or cap < 2 * rate:
+            continue
+        if miner_filter(m, "pre") or house_bad(m["endpoint"]) or fleet_excluded(a) or miner_busy(a) not in (None, "MinerCapacityFullyReserved", "OfferNonceUsed", "no live signed offer"):
+            continue
+        if miner_busy("house" + house_key(m["endpoint"])):      # 整家后台不通，先歇着
+            continue
+        lf = parse_time(fails.get(a))
+        if lf and now() - lf < timedelta(seconds=MINER_COOLDOWN_S):
+            continue
+        ok, bad = (fleet_miner_stats().get(endpoint_owner(m["endpoint"])) or [0, 0])[:2]
+        p = (ok * 2 + float(m.get("success_rate") or 0.5) * 4 + 1) / ((ok + bad) * 2 + 4 + 2)
+        if p < 0.35:                       # 12-31：以前要 0.6。这个数是按带报价的普通单算的，抢报价失败也算在里面；长单行不行另有名单（bare-rules）管，没做成过的每台只派一个去探
+            continue
+        st = fleet_miner_stats().get(endpoint_owner(m["endpoint"])) or []
+        good.append({**m, "rate": rate, "cap_all": cap, "p": max(p, 0.6), "tried": ok >= 10 and ok >= 0.7 * bad and len(st) >= 4 and float(st[3] or 0) >= 0.15 * ok})
+    if not good:
+        return []
+    rooms = miner_rooms([a for a, e in caps.items() if isinstance(e, dict) and _int_or(e.get("eff")) >= FAST_MIN_RATE])      # 20 秒量一次的空位
+    lap, head = miner_lapses([g["miner"] for g in good]), head_est()
+    if not lap or head is None:
+        rep.add("  等位子：占位到期表或当前区块读不到，这轮照旧")
+        return []
+    out, soon, H, rules = [], 0, {}, bare_rules()
+    for g in good:                      # 12-31：速率高、位子却空着的多半是别人试过不要的：只等别人抢着用的家
+        g["used"] = sum(x[1] for x in lap.get(g["miner"], []) if x[0] > head) / g["cap_all"]
+        H.setdefault(house_key(g["endpoint"]), []).append(g["used"])
+    good = [g for g in good if g["miner"] in lap and (g["tried"] or g["used"] >= SEAT_USED and not (len(H[house_key(g["endpoint"])]) >= 4 and sorted(H[house_key(g["endpoint"])])[len(H[house_key(g["endpoint"])]) // 2] < SEAT_USED))]       # tried = 我们的普通单在这家做成过不少，位子空着也不是陷阱
+
+    tcaps = bare_turn_caps()
+
+    def one(g, lap, fresh=False):
+        # 12-31 实测：盯 469 家三分钟，空出 34 个位子，12 块以后还有 85% 没人占，40 块以后 62%。所以先找现在就空着的；没有再等几分钟内到期的
+        n = rooms.get(g["miner"])
+        eta = seat_eta(lap[g["miner"]], g["cap_all"], g["rate"], head)
+        if not fresh and n is not None:
+            eta = 0 if n >= 1 else None if eta == 0 else eta
+        if eta is None or eta > SEAT_ETA:
+            return None
+        ru = rules.get(house_key(g["endpoint"])) or {}
+        if ru.get("max") is not None and ru["max"] < 3000:
+            return None
+        # 位子难抢：做得满的家，抢到一个就多占几个小时；没做成过的先开最短的
+        want = max(BARE[0]["window"], BARE[0].get("good") or 0) if bare_proven(ru) else BARE[0]["window"] if _int_or(ru.get("good")) else BARE_MIN_BLOCKS
+        # 各家都有最低押金（6 起）：速率两万的开 3600 块和 7000 块押的一样多，按押金够得着的最长时长开（以前一半的单子白白少做一半）
+        want = max(want, min(int(max(BARE_FLOOR, float(ru.get("min") or 0)) / (g["rate"] * BARE_TARIFF * 1.031)), 10800))
+        b = bare_plan({"offer_min": max(BARE_FLOOR, float(ru.get("min") or 0))}, g["rate"], {**BARE[0], "window": min(want, ru.get("max") or 10 ** 9)})
+        b = bare_turn_fit(b, g, tcaps.get(g["miner"]) or tcaps.get("@" + house_key(g["endpoint"])), BARE[0], max(BARE_FLOOR, float(ru.get("min") or 0)))
+        if not b or balance < b["escrow"] + CUR_RESERVE:
+            return None
+        real, _n = real_rate({**g, "cap": g["rate"]})
+        w = (g["p"] * min(g["rate"], 30000) / 20000) ** 2 * max(0.3, min(real / 0.4, 1.8)) * (0.25 if 0 < eta < 40 else 1.0) / (1 + eta / 600)
+        w *= 8.0 if bare_proven(ru) else 4.0 if _int_or(ru.get("good")) > _int_or(ru.get("bad")) else 0.5       # 12-31：一家行不行，基本每次都一样：做下来过的优先，没试过的少试
+        free = 1 if eta else max(1, min(3, int((g["cap_all"] - sum(x[1] for x in lap[g["miner"]] if x[0] > head)) // g["rate"])))
+        return (g["rnd"] ** (1 / max(w, 1e-6)), {**g, "free": free, "escrow": b["escrow"], "cap": g["rate"], "v_est": b["gn"] * float(MT_PRICE), "real": real, "arm": "bare", "max_dur": b["window"],
+                                                 "offer_turns": b["turns"], "seat": round(eta), "bare": {"window": b["window"], "turns": b["turns"], "seat": True,
+                                                 "wait_s": int(eta + 45), "block_s": block_s(), "losses": 2, "min_window": 3000}})
+    for g in good:
+        g["rnd"] = RNG.random()
+    out = sorted((c for c in (one(g, lap) for g in good) if c), key=lambda z: -z[0])
+    soon, out = len(out), [c for _k, c in out[:14]]
+    if out:                             # 上面用的是全队共用的旧表（速率最久 6 小时、占位最久 25 分钟）：入围的十几家现查一遍，按现在的情况再排
+        L = [c["miner"] for c in out]
+        miner_caps(L, 900)
+        c2, (now2, okn) = read_cache_json(BASE_DIR / "miner-caps.json", {}), resv_fetch(L)
+        new = []
+        for g in out:
+            e = c2.get(g["miner"]) if isinstance(c2, dict) else None
+            rate, cap = (_int_or(e.get("rate")), _int_or(e.get("cap"))) if isinstance(e, dict) else (0, 0)
+            if SEAT_RATE[0] <= rate <= SEAT_RATE[1] and cap >= 2 * rate and (g["miner"] in now2 or not okn):
+                new.append(one({**g, "rate": rate, "cap_all": cap}, now2 if okn else lap, bool(okn)))
+        out = seat_pick([x for x in new if x])
+    rep.add(f"  等位子开长单：合适的好矿工 {len(good)} 家，有空位或 {SEAT_ETA // 60} 分钟内到期的 {soon} 家" + ("；" + " → ".join(f"{c['name']}（{c['seat']} 秒后，押 {fmt(c['escrow'])}，约 {c['v_est']:.1f} 凭证）" for c in out) if out else ""))
+    return out
+
+
+BARE_TURN_G = 675_000         # 一轮最多大约做这么多 G_n（一轮的文字有上限；实测 30 条：48–49 轮做 0.66 凭证）
+
+
+def bare_turn_caps(new=None):
+    """矿工给“不带报价的单子”限的最多轮数：{矿工或 @家: 上限}，记一天。
+    01-02：有的好矿工开始回 unsolicited_bare_open_max_turns_226_gt_39（最多 39–55 轮）。以前见到 unsolicited 就当“整家不接”，
+    把好矿工停掉了；其实把轮数报小就接，一单还有 0.5–0.7 凭证。"""
+    p, t = BASE_DIR / "bare-turns.json", time.time()
+    d = read_cache_json(p, {})
+    d = {k: v for k, v in d.items() if isinstance(v, list) and len(v) == 2 and isinstance(v[0], int) and 0 <= t - float(v[1]) < 86400} if isinstance(d, dict) else {}
+    if new:
+        d.update({k: [int(v), int(t)] for k, v in new.items()})
+        try:
+            write_cache_json(p, d)
+        except OSError:
+            pass
+    return {k: v[0] for k, v in d.items()}
+
+
+def bare_turn_fit(b, g, turns, bare, lo):
+    """按矿工的轮数上限改这一单：轮数报小，押金和时长也跟着缩（轮数少，做不满那么久）。太少、不值手续费的返回 None。"""
+    if not b or not turns or b["turns"] <= turns:
+        return b
+    per = g["rate"] * BARE_TARIFF * 1.031
+    b = bare_plan({"offer_min": lo}, g["rate"], {**bare, "window": max(BARE_MIN_BLOCKS, min(b["window"], int(lo / per)))})
+    if not b:
+        return None
+    b = {**b, "turns": min(b["turns"], turns), "gn": min(b["gn"], turns * BARE_TURN_G)}
+    return b if b["gn"] * 2e-8 >= 0.25 else None
+
+
+def bare_rules():
+    """各家对“不带报价的单子”自己的规矩（矿工开了以后才说，那时手续费已经付了）：{家: {"max": 最长几块, "min": 最低押金, "at": 时间}}，记一天。"""
+    d = read_cache_json(BASE_DIR / "bare-rules.json", {})
+    t = time.time()
+    out = {}
+    for k, v in d.items() if isinstance(d, dict) else []:
+        if isinstance(v, dict) and 0 <= t - float(v.get("at") or 0) < 86400:
+            if v.get("max") == 0 and _int_or(v.get("bad")) == 1 and t - float(v["at"]) > 3 * 3600:
+                v = {a: b for a, b in v.items() if a != "max"}      # 只坏过一次的：停 3 小时再试
+            elif v.get("max") == 0 and _int_or(v.get("streak")) >= 3 and _int_or(v.get("good")) > _int_or(v.get("bad")) and t - float(v["at"]) > 3 * 3600:
+                v = {**{a: b for a, b in v.items() if a != "max"}, "streak": 2}      # 平时不错、连着坏 3 次停下来的：歇 3 小时再试一条
+            out[k] = v
+    return out
+
+
+def note_bare_rule(m, mts, rep):
+    """从矿工拒绝的原话里记下规矩；看不懂的“不接不带报价的单子”= 这家先不等（max = 0）。"""
+    e, h = " ".join([str(mts.get("error") or "")] + [str(x.get("msg") or "") for x in mts.get("errors") or [] if isinstance(x, dict)]), house_key(m.get("endpoint"))
+    new = {}
+    if re.search(r"inference_cap_\d+_ge_\d+", e):      # 这台同时做的条数满了（有的最多 10 条）：一时没空，不算这家坏；这台会歇半小时
+        rep.add(f"    {m.get('name')} 同时做的条数满了，不算这家不好")
+        return
+    a = re.search(r"max_turns_\d+_gt_(\d+)", e)
+    if a and int(a.group(1)) > 0:             # 只是嫌轮数多：记下上限，下次按它开，不算这家不好
+        n = int(a.group(1))
+        old = bare_turn_caps().get("@" + h)
+        bare_turn_caps({str(m.get("miner")): n, **({"@" + h: min(n, old or n)} if h else {})})
+        rep.add(f"    记下 {m.get('name')} 的规矩：不带报价最多 {n} 轮，下次按这个开")
+        return
+    a = re.search(r"max_duration_\d+_gt_(\d+)", e)
+    if a:
+        new["max"] = int(a.group(1))
+    elif "unsolicited" in e or "single_turn_required" in e:
+        new["max"] = 0
+    elif not _int_or(mts.get("turns")) and mts.get("open_tx_ok") and re.search(r"handshake|first turn did not start|turn_queue_timeout|→ [45]\d\d", e) and "minimum of" not in e:
+        # 通道开了却没接上（不让进、不理人、连不上）。一家没接上，下一次多半还是接不上：没做成过的一次就先停 3 小时，两次停一天
+        ru = bare_rules().get(h) or {}
+        new["bad"], new["streak"] = _int_or(ru.get("bad")) + 1, _int_or(ru.get("streak")) + 1
+        if new["bad"] > _int_or(ru.get("good")) or new["streak"] >= 3:
+            new["max"] = 0
+    a = re.search(r"minimum of ([\d.]+)", e)
+    if a:
+        new["min"] = float(a.group(1).rstrip("."))
+    if not new or not h:
+        return
+    d = bare_rules()
+    d[h] = {**(d.get(h) or {}), **new, "at": time.time()}
+    try:
+        write_cache_json(BASE_DIR / "bare-rules.json", d)
+    except OSError:
+        pass
+    rep.add(f"    记下 {h} 的规矩：" + "，".join(x for x in (("不接不带报价的单子" if new.get("max") == 0 else f"不带报价最长 {new['max']} 块") if "max" in new else "", f"最低押 {new['min']} FLOP" if "min" in new else "", f"没接上第 {new['bad']} 次" if "bad" in new else "", f"长单做下来 {new['good']} 次" if "good" in new else "") if x))
+
+
+def note_bare_result(m, mts, ok, rep):
+    """一条长单落账以后记这一家：结算了、凭证也像样 = good，做满目标九成 = full，不到一半 = low；做了没结、或者结了也没几个凭证 = bad。
+    12-31：以前只看“做没做下来”，15 条一条没结、7 条一共 0.2 凭证的，一直没停。"""
+    h, v, t = house_key(m.get("endpoint")), _int_or(mts.get("gn")) * 2e-8, _int_or(mts.get("target_gn")) * 2e-8
+    if not h or not mts.get("open_tx_ok") or not _int_or(mts.get("turns")):
+        return                                        # 没接上的由 note_bare_rule 记
+    d = bare_rules()
+    ru = dict(d.get(h) or {})
+    if ok and v >= 0.1:
+        ks = ["good"] + (["full"] if t > 0 and v >= 0.9 * t else ["low"] if v < 0.5 * t else [])
+    else:
+        ks = ["bad"]
+    for k in ks:
+        ru[k] = _int_or(ru.get(k)) + 1
+    ru["streak"] = _int_or(ru.get("streak")) + 1 if ks == ["bad"] else 0
+    if ru["streak"] >= 3 or ru.get("bad") and _int_or(ru["bad"]) > _int_or(ru.get("good")):
+        ru["max"] = 0
+    d[h] = {**ru, "at": time.time()}
+    try:
+        write_cache_json(BASE_DIR / "bare-rules.json", d)
+    except OSError:
+        pass
+    if ks == ["bad"]:
+        rep.add(f"    记下 {h}：这条{'没结算' if not ok else f'只有 {v:.2f} 凭证'}，累计不好 {ru['bad']} 次、好 {_int_or(ru.get('good'))} 次" + ("，先不选" if ru.get("max") == 0 else ""))
+
+
+def bare_margin(win):
+    """结尾留给结算的区块：160 轮登记要两三分钟，几百轮的多留一点。"""
+    return BARE_MARGIN if win <= 7200 else BARE_MARGIN + 400
+
+
+def bare_proven(ru):
+    """这一家的长单基本都能做满（最少 5 条，做满的是不好的 3 倍以上）：可以一次开得更久。"""
+    f = _int_or(ru.get("full"))
+    return f >= 5 and f >= 3 * (_int_or(ru.get("low")) + _int_or(ru.get("bad")))
+
+
+def bare_plan(c, cap, bare):
+    """这家不带报价能开多长、押多少、做几轮：{"window", "turns", "escrow", "gn"}；开不了返回 None。
+    押金取“链上最低”和“这家报价的最低押金”里大的（官方程序核对报价时要求押金不低于它）；超过上限就缩短时长。"""
+    if cap < FAST_MIN_RATE:
+        return None
+    per = cap * BARE_TARIFF * 1.03                        # 多押 3%：提交前速率可能变一点
+    win = min(bare["window"], int(float(bare["top"]) / per))
+    if win < BARE_MIN_BLOCKS:
+        return None
+    esc = max(Decimal(str(win * per)), Decimal(c.get("offer_min") or 0)).quantize(Decimal("0.01"), rounding=ROUND_UP)
+    if esc > bare["top"]:
+        return None
+    mg = bare_margin(win)
+    g = min(cap * (win - mg), int(float(esc) * MT_FILL / float(MT_PRICE)))
+    return {"window": win, "turns": min(1000, g // G_PER_TURN + 12), "escrow": esc, "gn": g}
+
+
 def long_test_arm(picked):
     """12-22 长通道小样本测试。mt-overrides.json 写 {"long_share": 0.25, "long_until": "2026-12-23T00:30:00+08:00"}：
     钱多的钱包、候选里有长通道矿工时，随机抽 25% 先试长通道（"long"），其余照旧（"base"）；过了 long_until 自动停。
@@ -5596,7 +6401,37 @@ def long_test_arm(picked):
 FAST = [None]              # 本轮分到的组：None = 没在测；"base" = 照旧；"fast" = 高速矿工优先
 FAST_CAP = [None]          # fast 组这一轮的押金上限
 FAST_MIN_RATE = 12000      # 每通道速率（G/块）到这么多才算高速
+DUE = [False]              # 这一轮是“已经花够、花过 5 以上，接着花”（due_more，small_hold 里定）
 GROW = [False]             # 这一轮是不是按“小钱包养大”的办法做的（记在 settlements 的 arm = grow）
+
+
+SIDE_IDS = [frozenset()]   # 这一轮开始前就在链上的旧通道（失败后还没到期的），开新单时不算它
+
+
+def side_ok(balance, n=1):
+    """12-30：失败的单子，通道要等到期（几十分钟到一个多小时）才退押金，以前这段时间钱包一直干等：余额 20 以上的钱包有两成时间耗在这上面。
+    mt-overrides.json 写 "side_min": 20 = 余额到 20、旧通道不超过 2 条的，不等它，接着开下一单；旧押金到期照样自动退。
+    同一个钱包同一时间只有一个进程（单实例锁），所以开轮时看到的通道都没人在用。没写、写坏了：和以前一样等。"""
+    ov = read_cache_json(BASE_DIR / "mt-overrides.json", {})
+    v = ov.get("side_min") if isinstance(ov, dict) else None
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 10 or balance is None or n > 2:
+        return False
+    return Decimal(balance) >= Decimal(str(v))
+
+
+def due_more(claims, settlements, balance):
+    """12-30 官方把每个钱包 24 小时的上限从 100 提到 10,000 以后：续领 = 上次领水后花掉的 2 倍（最少 10），花过 5 以上，再花多少就多领多少的 2 倍，攒着不花没有好处。
+    mt-overrides.json 写 "due_min": 4.5 = 已经花够续领、上次领水后花掉 5 以上、余额到 4.5 的，接着开押金 grow_big_min 以上的单（和“养大”一样挑矿工）。
+    领水不花手续费，所以不留“万一退款”那份钱。没写、写坏了、还没花够，都和以前一样（先攒着）。"""
+    ov = read_cache_json(BASE_DIR / "mt-overrides.json", {})
+    v = ov.get("due_min") if isinstance(ov, dict) else None
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 3 or balance is None or Decimal(balance) < Decimal(str(v)):
+        return False
+    lt = parse_time((claims.get("last_success") or {}).get("time")) if isinstance(claims, dict) else None
+    if not lt or spend_gap(claims, settlements) > 0:
+        return False
+    p = sum(float(to_dec(x.get("minerPaid")) or 0) for x in settlements[-80:] if (parse_time(x.get("time")) or lt) > lt)
+    return p / 0.85 >= 4.9
 
 
 def grow_cap(balance):
@@ -5613,7 +6448,7 @@ def grow_cap(balance):
         top, low = Decimal(str(ov.get("grow_escrow") or 6.5)), Decimal(str(ov.get("grow_min") or 10))
     except (TypeError, ValueError, InvalidOperation):
         return None
-    if not until or now() >= until or Decimal(balance) < low:
+    if not until or now() >= until or (Decimal(balance) < low and not DUE[0]):
         return None
     return min(top, MAX_ESCROW)
 
@@ -5645,7 +6480,7 @@ def fast_test_arm(balance):
             top = Decimal(str(ov.get("fast_escrow") or 15))      # 钱多的照样按余额的三分之一放宽，但不超过 fast_escrow
         except InvalidOperation:
             top = Decimal(15)
-        cap = min(max(g, min(balance / 3, top)), MAX_ESCROW, balance - max(CUR_RESERVE, Decimal(4)))
+        cap = min(max(g, min(balance / 3, top)), MAX_ESCROW, balance - (CUR_RESERVE if DUE[0] else max(CUR_RESERVE, Decimal(4))))
         FAST[0], GROW[0] = "fast", True
         FAST_CAP[0] = max(cap, min(MAX_ESCROW, SESSION_ESCROW)).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
         return "fast"
@@ -5668,19 +6503,42 @@ def is_fast(c):
 
 
 def fast_order(cands):
-    """fast 组的尝试顺序：高速矿工在前，按“估计每小时凭证”² 加权随机（见 real_rate）；都不行再用其余的。"""
+    """fast 组的尝试顺序：高速矿工在前，按“估计每小时凭证”² 加权随机（见 real_rate）；都不行再用其余的。
+    12-31：每小时凭证里摊进找矿工的时间（hold，一单做得长的占便宜）；两分钟内刚挂的报价多半还在、矿工也真有空位，优先。"""
     def w(c):
-        return max((float(c.get("real") or 0) * 10 * (1.3 if c.get("avail") else 1.0)) ** 2 * flop_factor(c), 1e-9)
+        return max((float(c.get("real") or 0) * 10 * (1.3 if c.get("avail") else 1.0) * float(c.get("hold") or 0.6) / 0.6) ** 2
+                   * (1.5 if (c.get("offer_age") or 1e9) < 120 else 1.0) * flop_factor(c), 1e-9)
     f = [c for c in cands if is_fast(c)]
     f.sort(key=lambda c: RNG.random() ** (1.0 / w(c)), reverse=True)
     ids = {id(c) for c in f}
     return f + [c for c in cands if id(c) not in ids and c["escrow"] <= SESSION_ESCROW], len(f)
 
 
+G_PER_TURN = 600_000           # 一轮最多做约 60 万 G（3 万字的材料；实测 57–62 万，约 0.012 凭证）
+SHORT_LIFE, SHORT_MARGIN = 3000, 600       # 时长不到 3000 块的通道，结算要多留时间（和 flop_multiturn.mjs 的 short_life / short_margin 一致）
+OPEN_COST_H = 2.0              # 开成一单要付出的代价，折成名额小时：名额经常空着、缺的是“开成一单”的机会，所以往大里算，每单能拿得多的优先。mt-overrides.json 的 open_cost_h 可以改
+RICH = [None]                  # 这个钱包的余额（mt_apply_caps 里记）：FLOP 不能在钱包之间挪，钱多的钱包不用省着花
+
+
+def session_plan(c, cap):
+    """12-31：这份报价最多能做多少 G、大约占名额几小时。以前只按“速率 × 时长”估，没看报价的轮数上限：只让做 20 轮的（一单约 0.24 凭证）
+    被估成 1.3–2.4，排到能做 45 轮的（一单约 0.54）前面，六七成的单子都开成了 20 轮的。"""
+    dur, turns = _int_or(c.get("max_dur")) or MAX_DURATION_S, _int_or(c.get("offer_turns")) or 45
+    use = max(0, min(dur - (SHORT_MARGIN if dur < SHORT_LIFE else MT_CLOSE_MARGIN), MT_MAX_BLOCKS))
+    speed = min(cap, 25000)      # 标称更高的，实际也很少跑得到
+    g = min(speed * use, min(turns, 45) * G_PER_TURN)
+    return g, g / max(speed, 1) * 2.1 / 3600 + 0.08
+
+
 def mt_apply_caps(picked, balance, use_life=False):
     """多轮模式：按矿工校准算力定每个候选的托管额和预计凭证。结算要求 G_n ≤ 算力 × 已过区块，
     所以一条通道最多做到 算力 × MT_SETTLE_BLOCKS 个 G_n（× 2e-8 就是凭证）；托管多了做不满，多出来的只是白付给矿工。
     校准过期的（算力 0）去掉：SDK 结算时会当成没算力去退款，白付开通道手续费。返回 (候选, 报告里的一句话)。"""
+    RICH[0] = float(balance) if balance is not None else None
+    try:
+        wait_h = min(10.0, max(0.0, float(read_cache_json(BASE_DIR / "mt-overrides.json", {}).get("open_cost_h", OPEN_COST_H))))
+    except (AttributeError, TypeError, ValueError):
+        wait_h = OPEN_COST_H
     caps = miner_caps([c["miner"] for c in picked])
     if caps is None:
         return picked, "多轮：这次读不到矿工校准算力，托管和排序照旧"
@@ -5706,10 +6564,19 @@ def mt_apply_caps(picked, balance, use_life=False):
                      MAX_ESCROW, FAST_CAP[0] or SESSION_ESCROW, (balance - CUR_RESERVE).quantize(Decimal("0.01"), rounding=ROUND_DOWN))
             lo = max(Decimal(c.get("offer_min") or 0), CUR_MIN_ESCROW or MIN_ESCROW).quantize(Decimal("0.01"), rounding=ROUND_UP)
             esc = max(lo, min(want, hi))
-        v = min(esc * Decimal(str(MT_FILL)), v_cap)
+        g, hours = session_plan(c, cap)
+        v = min(float(esc) * MT_FILL, g * float(MT_PRICE))
         real, nominal = real_rate({**c, "cap": cap})
-        v = float(v) * min(1.0, 25000 / cap) * max(0.02, min(real / max(nominal, 1e-6), 2.0))      # 12-23：标称打个实测的折扣
-        out.append({**c, "cap": cap, "escrow": esc, "v_est": v, "fee_est": fee, "real": real})
+        v = v * max(0.02, min(real / max(nominal, 1e-6), 2.0))      # 12-23：标称打个实测的折扣
+        if BARE[0]:
+            b = bare_plan(c, cap, BARE[0])
+            if not b:
+                continue
+            hours = b["window"] * 2.1 / 3600
+            out.append({**c, "cap": cap, "escrow": b["escrow"], "v_est": b["gn"] * float(MT_PRICE) * max(0.02, min(real / max(nominal, 1e-6), 2.0)), "fee_est": fee, "real": real,
+                        "hold": hours / (hours + wait_h), "bare": {"window": b["window"], "turns": b["turns"]}})
+            continue
+        out.append({**c, "cap": cap, "escrow": esc, "v_est": v, "fee_est": fee, "real": real, "hold": hours / (hours + wait_h)})
     ok = [c for c in out if c.get("cap")]
     caps_s = sorted(c["cap"] for c in ok)
     note = (f"多轮：按每通道速率定托管和排序（速率中位 {caps_s[len(caps_s) // 2]:,} G/块" if caps_s else "多轮：按每通道速率定托管（")
@@ -5739,15 +6606,24 @@ def run_session(addr, m, settlements, rep, agent_state, prompts):
         _cfg["tip_flop"] = mt_tip(bal_before, m["escrow"])
         _cfg["tip_auto"] = mt_tip_auto(bal_before, m["escrow"])
         _cfg["open_era"] = OPEN_ERA
+        _cfg["escrow_raw"], _cfg["min_dur"] = str(int(Decimal(str(m["escrow"])) * UNIT)), MAX_DURATION_S      # 等报价时知道什么样的合适（waitOffers）
+        if m.get("bare"):
+            w = m["bare"]["window"] + int(m["bare"].get("wait_s", 0) / 2.6)
+            _cfg.update(bare=m["bare"], seat_at=m["miner"], max_blocks=m["bare"]["window"] - bare_margin(m["bare"]["window"]), close_margin_blocks=bare_margin(m["bare"]["window"]), max_turns=m["bare"]["turns"],
+                        max_wall_s=int(w * 2.6) + 300, hard_s=int(w * 2.9) + 1500)
+        _slim = node_slim_arm()
+        if _slim:
+            _cfg["slim"] = True
+            mt = mt[:1] + NODE_SLIM + mt[1:]
         save_json(WORKDIR / "mt-cfg.json", _cfg)
         sent = "@@MT@@"
         rep.add(f"    多轮长上下文：同一通道连续多轮，目标把 G_n 做到托管 {fmt(m['escrow'])} 的 {MT_FILL:.0%}（凭证 = G_n × 2e-8）")
     started = now()
     r = run_flop_wss(["session", "run", "--miner", m["miner"], "--endpoint", m["endpoint"], "--model", m["model"],
                   "--prompt", sent, "--max-flop", str(m["escrow"]), "--max-tokens", MT_MAX_TOKENS if mt else MAX_TOKENS,
-                  "--max-duration", str(MAX_DURATION_S), "--via", SESSION_VIA, "--json"]
-                 + (["--indexer", m.get("indexer") or OFFER_INDEXER] if SESSION_VIA != "force" else []),
-                 keyed=True, timeout=MT_SESSION_TIMEOUT_S if mt else SESSION_TIMEOUT_S,
+                  "--max-duration", str(MAX_DURATION_S), "--via", "force" if "seat" in m else SESSION_VIA, "--json"]
+                 + (["--indexer", m.get("indexer") or OFFER_INDEXER] if SESSION_VIA != "force" and "seat" not in m else []),
+                 keyed=True, timeout=(int(m["bare"]["window"] * 2.9) + 1500 + int(m["bare"].get("wait_s", 0)) if m.get("bare") else MT_SESSION_TIMEOUT_S) if mt else SESSION_TIMEOUT_S,
                  bin=(mt + [str(WORKDIR / "mt-cfg.json")]) if mt else None)
     mts = _safe_json(mt_stats, None) if mt else None
     mts = mts if isinstance(mts, dict) else None
@@ -5758,6 +6634,10 @@ def run_session(addr, m, settlements, rep, agent_state, prompts):
     if mts and mts.get("rpc_lag"):
         rep.add(f"    没开通道：两个节点的已确认区块都落后（{mts['rpc_lag']} 块），交了也等不到结论；没提交、没花钱，过一会儿再试")
         return "rpc_down"
+    if mts and str(mts.get("open_gone") or "").startswith("seat_") and _int_or((mts.get("seat") or {}).get("lost")):       # 抢输过、后来又等不到的也算：手续费已经付了。12-31：空位被别人抢先，进了块才被拒：白付了手续费，没开成
+        rep.add(f"    没开通道：空位被别人抢先 {(mts.get('seat') or {}).get('lost')} 次（白付了手续费），换一家等")
+        note_race_loss(mts)
+        return "busy_paid"
     if mts and mts.get("open_gone"):       # 12-30：提交前就查到开不成：没提交、没花钱，换矿工
         kind, wait, why = OPEN_GONE.get(mts["open_gone"], (None, None, str(mts["open_gone"])))
         if kind:
@@ -5777,6 +6657,20 @@ def run_session(addr, m, settlements, rep, agent_state, prompts):
         rep.add(f"    多轮：{mts['turns']} 轮，用时 {mts.get('seconds')} 秒，通道 G_n {gn:,}（目标 {int(mts.get('target_gn') or 0):,}，"
                 f"矿工算力 {mts.get('cap') or '?'} G/秒，停止原因 {mts.get('stop')}"
                 + (f"，{mts['error'][:60]}" if mts.get("error") else "") + f"）；按 G_n×2e-8 约 {gn * 2e-8:.4f} 凭证")
+    if mts and m.get("bare"):
+        note_bare_rule(m, mts, rep)
+    if mts and m.get("bare") and mts.get("open_tx_ok") and not _int_or(mts.get("turns")) and not re.search(r"max_turns_\d+_gt_\d+", json.dumps(mts.get("errors") or "") + str(mts.get("error") or "")):
+        mark_miner_busy(m["miner"], "NoStart", 1800)        # 整家好不好另算；这一台刚开了没接，全队先歇半小时
+        rep.add(f"    {m['name']} 开了没接上：全队半小时内不去这台")
+        _e = " ".join([str(mts.get("error") or "")] + [str(x.get("msg") or "") for x in mts.get("errors") or [] if isinstance(x, dict)])
+        if "backend_unavailable" in _e and house_key(m.get("endpoint")):
+            # 整家后台不通：再去开手续费白付、押金锁到过期。这种是整家的事：这台电脑 45 分钟内不去这一家
+            mark_miner_busy("house" + house_key(m["endpoint"]), "HouseDown", 2700)
+            rep.add(f"    {house_key(m['endpoint'])} 的后台不通（miner_backend_unavailable）：45 分钟内不去这一家")
+    if mts and re.search(r"gas budget|turn budget used", str(mts.get("error") or "")) and _int_or(mts.get("turns")) < 12 and house_key(m.get("endpoint")):
+        # 12-31：有几家每轮扣 2 FLOP 多的链上手续费，5 FLOP 押金 1 轮都做不了，12 FLOP 做 4 轮就收走 10 FLOP：整家停两天
+        mark_miner_busy("house " + house_key(m["endpoint"]), "GasBudget", 48 * 3600)
+        rep.add(f"    {house_key(m['endpoint'])} 每轮都从押金里扣链上手续费：全队两天内不选这一家")
     if mts and not mts.get("turns") and mts.get("stop") == "first_fail":
         rep.add(f"    多轮：第 1 轮就失败（{str(mts.get('error') or '')[:80]}），已立刻退出，不占着名额等通道到期；通道到期后再回收")
         try:
@@ -5815,7 +6709,7 @@ def run_session(addr, m, settlements, rep, agent_state, prompts):
         for c in chs:
             if channel and str(c.get("channel_id", "")).lower() == channel.lower() and not state:
                 state = ch_state(c)
-            if not is_terminal(ch_state(c)) and not channel_stuck(c):
+            if not is_terminal(ch_state(c)) and not channel_stuck(c) and str(c.get("channel_id") or "").lower() not in SIDE_IDS[0]:
                 still_open = True
     paid = chan_paid(info) or bool(state and "settled" in state)
     ok = cli_ok or paid
@@ -5846,7 +6740,7 @@ def run_session(addr, m, settlements, rep, agent_state, prompts):
         "voucher_before": str(v_before) if v_before is not None else None,
         "voucher_delta": str(v_delta) if v_delta is not None else None,  # 凭证按 finalized 区块铸造，没赶上的下一轮补
         "finish_reason": out.get("finish_reason"), "completion_tokens": out.get("completion_tokens"), "rpc": r.get("rpc"),
-        "mt": mt_summary(mts), "offer_dur": m.get("max_dur"), **({"lt": m["lt"]} if m.get("lt") else {}),
+        "mt": mt_summary(mts), "offer_dur": m.get("max_dur"), "offer_turns": m.get("offer_turns"), **({"bare": m["bare"]["window"]} if m.get("bare") else {}), **({"lt": m["lt"]} if m.get("lt") else {}),
         **({"arm": m["arm"], "cap": m.get("cap"), "v_est": m.get("v_est")} if m.get("arm") else {}),
         "error": None if cli_ok else {
             "code": err.get("code") or ("CLI_TIMEOUT" if r["timeout"] else None),
@@ -5857,6 +6751,8 @@ def run_session(addr, m, settlements, rep, agent_state, prompts):
     settlements.append(rec)
     save_json(SETTLEMENTS, settlements)
     rep.sessions.append(rec)
+    if mts and m.get("bare"):
+        note_bare_result(m, mts, ok, rep)
     if not (mts or {}).get("open_dead"):        # 12-30：没排进区块、被链上拒绝，不是节点的错，不拿来比较节点
         rpc_note(r.get("rpc"), channel, ok, rec["error"])
 
@@ -5870,6 +6766,13 @@ def run_session(addr, m, settlements, rep, agent_state, prompts):
         return "ok"
     e = rec["error"]
     rep.add(f"    ✗ 推理失败：{e['code']} {e['message'][:160]}")
+    if outsiders_full(e.get("message")):
+        mark_miner_busy(m["miner"], "名单外的名额满了", 3600)
+        rep.add("      这台矿工只给自己名单里的钱包留名额，一小时内全队先不选它")
+    if "no active calibration" in str(e.get("message") or ""):
+        # 01-01 18 点：校准失效的矿工看着有空位，每个钱包都去试一次（没花钱，但白占一轮）：一小时内全队先不选它
+        mark_miner_busy(m["miner"], "CalibrationUnavailable", 3600)
+        rep.add("      这台矿工的校准失效了，一小时内全队先不选它")
     if e.get("failure") or e.get("recovery"):
         rep.add(f"      诊断：failure={e['failure']} recovery={e['recovery']}")
     rep.add(f"      通道 {channel or '未创建/未知'}，链上状态 {state or '未查到'}，余额差 {fmt(spent)} FLOP")
@@ -6612,6 +7515,8 @@ def guard_lists():
 
 def house_bad(endpoint):
     """这一家最近老是不结算 / 接不上：返回说明，否则 None。"""
+    if miner_busy("house " + house_key(endpoint)) == "GasBudget":
+        return "这一家每轮都从押金里扣链上手续费，几轮就花完，不选"
     h, low, rate = house_cfg()
     if h <= 0:
         return None
@@ -6656,6 +7561,8 @@ def flop_factor(c):
         except (KeyError, TypeError, ValueError):
             _FLEET["price"] = None
     b, avg = _FLEET["fw"], _FLEET["vpf"]
+    if RICH[0] is not None and RICH[0] >= 25:      # 12-31：放水以后很多钱包有上百 FLOP，还按“省 FLOP”挑，大家都去抢那几家便宜的、十次九次抢不到
+        b *= 0.25 if RICH[0] >= 60 else 0.5
     if b <= 0:
         return 1.0
     if _FLEET["price"] is not None:          # 矿工会突然涨价、少给（实测有一家：以前 10 FLOP 换 0.4 凭证，突然变成 13 FLOP 换 0.25），72 小时的旧账反应太慢
@@ -9042,6 +9949,9 @@ def small_stop():
 
 def small_hold(claims, settlements, balance):
     """余额小、已经花够续领：这一轮不再推理。读不到余额就照常。"""
+    DUE[0] = False
+    if grow_cap(balance) is None:
+        DUE[0] = due_more(claims, settlements, balance)
     if refill_window(claims) is False:
         return False                 # 12-23：官方只查得到约 10 小时内的上次领水，过线的等不来续领，攒着没用：照常推理。官方恢复后自动变回先攒着
     if grow_cap(balance) is not None:
@@ -9053,6 +9963,37 @@ def small_hold(claims, settlements, balance):
 def _status_balance(name=None):
     st = _safe_json(BASE_DIR / "status" / f"{name or wallet_name(WORKDIR)}.json", None)
     return to_dec(st.get("balance")) if isinstance(st, dict) else None
+
+
+def _known_balance(d):
+    """这个钱包最后一次真读到的余额。status 里没有时（最后一轮正好连不上链）到 run.log 往前找。
+    网络断一下，最后一轮没读到余额的钱包以前会被当成 0 停掉，停了就不再跑、也就永远读不到，钱一直闲着。"""
+    b = _status_balance(d.name)
+    if b is not None:
+        return b
+    try:
+        with open(d / "run.log", "rb") as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - 60000))
+            a = re.findall(r"当前余额：([\d.]+)", f.read().decode("utf-8", "replace"))
+        return to_dec(a[-1]) if a else None
+    except OSError:
+        return None
+
+
+def note_race_loss(mts):
+    """抢位子没抢到、一条通道也没开成：白付的手续费记一笔到 race-loss.jsonl（不进 settlements），监控网页算花费时要加上。"""
+    try:
+        n, tip = _int_or((mts.get("seat") or {}).get("lost")), to_dec(mts.get("tip")) or Decimal(0)
+        if n <= 0:
+            return
+        p = BASE_DIR / "race-loss.jsonl"
+        if p.exists() and p.stat().st_size > 1_500_000:
+            keep = p.read_text(encoding="utf-8", errors="replace").splitlines()[-6000:]
+            p.write_text("\n".join(keep) + "\n", encoding="utf-8")
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"t": int(time.time()), "w": wallet_name(WORKDIR), "n": n, "fee": round(n * (1.24 + float(tip)), 3)}) + "\n")
+    except (OSError, ValueError, TypeError, ArithmeticError):
+        pass
 
 
 def ip_plan():
@@ -9128,7 +10069,7 @@ def build_ip_plan(old=None):
             s = [x for x in s if isinstance(x, dict)] if isinstance(s, list) else []
             got = bool(c.get("last_success")) or any(isinstance(h, dict) and h.get("result") == "success" for h in c.get("history") or [])
             got = got or d.name in inbox or d.name in chain      # 12-24：钱已经到了、只是本地还没记上：别停它，让它跑起来补记录
-            info.append({"n": d.name, "got": got, "bal": _status_balance(d.name) or Decimal(0), "pending": _claim_in_flight(c.get("pending")),
+            info.append({"n": d.name, "got": got, "bal": _known_balance(d) or Decimal(0), "pending": _claim_in_flight(c.get("pending")),
                          "spent": got and spend_gap(c, s) <= 0, "due": _refill_due(c, s) if keep_n and got else 0.0, "dud": not got and bool(c.get("spend_missing_at")),
                          "fed": any(x.get("ok") and (parse_time(x.get("time")) or day) > day for x in s[-60:])})
         claimed, fresh = [x for x in info if x["got"]], [x for x in info if not x["got"]]
@@ -9162,7 +10103,15 @@ def build_ip_plan(old=None):
                     return 3
                 since = out["weak"][x["n"]] = float(weak.get(x["n"]) or t)       # 亏空：正在推理时余额会暂时变少，满 3 小时才算
                 return 3 if x["n"] in prev_keep and t - since < IP_BROKE_S else 0
-            order = sorted(info, key=lambda x: (tier(x), x["n"] in prev_keep, not x["got"] and bool(x["pending"] or x["n"] in prev_start), float(x["bal"]) + x["due"]), reverse=True)
+            def rich(x):                # 2027-01-02：开得起长单的（12 FLOP 以上）先留；正在跑的做单时押金在外面，少于 7 满 3 小时才算没钱
+                v = float(x["bal"]) + x["due"]
+                if not x["got"] or x["n"] not in prev_keep:
+                    return x["got"] and v >= 12
+                if v >= 7:
+                    return True
+                since = out.setdefault("poor", {})[x["n"]] = float((old.get("poor") or {}).get(x["n"]) or t)
+                return t - since < IP_BROKE_S
+            order = sorted(info, key=lambda x: (tier(x), rich(x), x["n"] in prev_keep, not x["got"] and bool(x["pending"] or x["n"] in prev_start), float(x["bal"]) + x["due"]), reverse=True)
             out["keep"] += [x["n"] for x in order[:keep_n]]
             out["starter"] += [x["n"] for x in order[:keep_n] if not x["got"] and x["n"] not in out["starter"]]
             out["paused"] += [x["n"] for x in order[keep_n:] if x["n"] not in inbox]       # 刚领到、还没记上账的：先跑一趟记上，下次再停

@@ -13,6 +13,7 @@
   · 差矿工先停用、好矿工别误停：失败多而且产出低的、收了钱几乎不出凭证的先停，6 小时后自动恢复；
   · 某家矿工一开“连接保活”就连不上 → 对它不用保活；是自己程序的问题造成的旧失败，不算那家矿工的；
   · 名额空着太多 → 放宽停用；Windows 内存快满 → 临时少开几个名额，缓过来再加回去（不超过原来的数）；
+  · Mac 内存还宽裕、名额又一直满着 → 每半小时加 2 个，最多加到 guard-config.json 的 "slots_max"（没写 = 不加）；内存紧了马上减 4 个；
   · 小费上限低于行情 → 在 tip_hard_max 以内抬一点。
 绝不做：碰钱包 / 密码 / 代理文件、换 IP、转 FLOP、结束任何进程、改押金上限。不联网。
 
@@ -39,7 +40,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 IS_WIN = os.name == "nt"
-VERSION = 6
+VERSION = 8
+IS_MAC = sys.platform == "darwin"
 H = 3600.0
 SHARED_SUFFIX = ("sslip.io", "nip.io", "duckdns.org", "ts.net", "trycloudflare.com", "ngrok.io", "ngrok-free.app", "ngrok.app", "dedyn.io",
                  "ddns.net", "github.io", "gradio.live", "runpod.net", "vast.ai")
@@ -47,7 +49,7 @@ CODE = ("flop_agent.py", "flop_multiturn.mjs", "flop_claimer.py")
 CONF = ("mt-overrides.json", "ip-plan-config.json", "light-claim-config.json", "session-slots.txt", "guard-config.json", "dash-push.json")
 # 标准线：[正常线, 异常线]。voucher = 每个名额每小时的凭证；claims = 3 小时领水次数，不写就按钱包数估。
 # 每台电脑的钱包和余额不一样，跑几天后用 --baseline 算出自己的，写进 guard-config.json 的 lines
-LINES = {"voucher": [0.25, 0.12], "ok_rate": [0.65, 0.55], "waste": [0.35, 0.45], "inblock": [0.70, 0.50], "slots": [0.88, 0.70], "claims": None, "vpf": [0.025, 0.015]}
+LINES = {"voucher": [0.25, 0.12], "ok_rate": [0.65, 0.55], "waste": [0.35, 0.45], "inblock": [0.70, 0.50], "slots": [0.88, 0.70], "claims": None, "vpf": [0.025, 0.015], "pre": [0.35, 0.5]}
 
 
 # ---------------------------------------------------------------- 小工具
@@ -172,6 +174,22 @@ def slots_of(cfg):
     return 12
 
 
+def mac_mem():
+    """macOS：{gb 总内存, free 系统说的剩余比例, lv 压力（1 正常 2 偏高 4 很高）, swap 用掉的交换 GB}；读不到返回 None。
+    闲着的推理进程会被系统压缩、换出，看“还空多少”没有意义，要看系统自己算的剩余比例和压力。"""
+    if not IS_MAC:
+        return None
+    try:
+        def out(*c):
+            return subprocess.run(c, capture_output=True, text=True, timeout=15).stdout
+        a = out("/usr/sbin/sysctl", "-n", "hw.memsize", "kern.memorystatus_vm_pressure_level", "vm.swapusage").splitlines()
+        w = re.search(r"used = ([\d.]+)M", a[2])
+        f = re.search(r"free percentage:\s*(\d+)%", out("/usr/bin/memory_pressure", "-Q"))
+        return {"gb": round(int(a[0]) / 2 ** 30), "lv": int(a[1]), "swap": round(float(w[1]) / 1024, 1), "free": int(f[1]) / 100}
+    except Exception:  # noqa: BLE001
+        return None
+
+
 # ---------------------------------------------------------------- 读数据
 def kind(x):
     """一条推理记录是哪种结果。"""
@@ -225,7 +243,8 @@ class Fleet:
                     v = (num(mt.get("gn")) * 2e-8 if mt.get("gn") is not None else num(x.get("voucher_delta"))) if k == "ok" else 0.0
                     e = x.get("error")
                     msg = str(e.get("message") if isinstance(e, dict) else e or "") + " " + str(mt.get("error") or "")
-                    self.rec.append({"c": max(0.0, num(x.get("net_spent"))), "a": max(ts(x.get("started") or x.get("time")), b - 2 * H), "b": b, "k": k, "h": house(x.get("endpoint")), "v": v,
+                    self.rec.append({"m": re.sub(r"0x[0-9a-f]{8,}|https?://\S+", "…", msg).strip()[:80] if k == "none" else "",      # 开单前就失败的：留下是什么报错
+                                     "c": max(0.0, num(x.get("net_spent"))), "a": max(ts(x.get("started") or x.get("time")), b - 2 * H), "b": b, "k": k, "h": house(x.get("endpoint")), "v": v,
                                      "p": num(x.get("minerPaid")) if x.get("ok") or x.get("counts_as_spend") else 0.0, "h2": bool(mt.get("h2")) and mt.get("ab") != "base", "x4": bool(re.search(r"session/\w+ → 4\d\d", msg)) and "401" not in msg})
             a = mtime(os.path.join(p, "mt-cfg.json"))
             if a > last and self.now - max(a, mtime(os.path.join(p, "mt-stats.json"))) < 2700:
@@ -552,7 +571,7 @@ class Guard:
     def check_mem(self):
         ml, p = mem_left(), self.base / "session-slots.txt"
         if ml is None:
-            return
+            return self.check_mac(p)
         left, phys = ml
         low = left < 0.02 or phys < 1.2
         self.item("mem", "内存余量", f"{left:.0%}，物理内存剩 {phys:.1f} GB", "r" if low else "y" if left < 0.05 or phys < 3 else "g")
@@ -572,6 +591,34 @@ class Guard:
             if self.fix("memup", f"名额从 {cur} 加回 {min(top, cur + 2)}", "内存缓过来了", lambda: put(min(top, cur + 2)), cool=H) and cur + 2 >= top:
                 self.mem.pop("slots_top", None)
 
+    def check_mac(self, p):
+        """12-31：Mac 的内存。名额一直满着、内存宽裕就往上加（要写 slots_max）；紧了就减，减完两小时内不再加，而且以后最多加到出事前的数。"""
+        m = mac_mem()
+        if m is None:
+            return
+        tight = m["lv"] >= 4 or m["free"] < 0.15
+        self.item("mem", "内存", f"剩 {m['free']:.0%}（共 {m['gb']} GB，压力{'正常' if m['lv'] < 2 else '偏高' if m['lv'] < 4 else '很高'}，交换 {m['swap']} GB）",
+                  "r" if tight else "y" if m["free"] < 0.3 else "g")
+        base, top = int(self.cfg.get("slots") or 32), int(num(self.cfg.get("slots_max")))
+        try:
+            cur = int(p.read_text("utf-8").strip())
+        except (OSError, ValueError):
+            cur = base
+
+        def put(n):
+            Path(str(p) + ".new").write_text(str(n), "utf-8")
+            replace(str(p) + ".new", p)
+        low = max(20, base - 8)
+        if tight and cur > low and self.fix("mac_dn", f"名额先从 {cur} 减到 {max(low, cur - 4)}", f"内存只剩 {m['free']:.0%}，再满推理会变慢", lambda: put(max(low, cur - 4)), cool=1200):
+            self.mem["mac_cap"], self.mem["mac_cap_at"] = max(low, cur - 4), self.now
+            return
+        cap = int(num(self.mem.get("mac_cap"))) if self.now - num(self.mem.get("mac_cap_at")) < 24 * H else 0      # 出过一次紧的：一天内不再越过那个数
+        lim = min(top, cap) if cap else top
+        cool = self.mem.get("cool") or {}
+        self.mem["full"] = (int(self.mem.get("full") or 0) + 1) if self.live >= cur - 1 else 0
+        if cur < lim and self.mem["full"] >= 2 and m["free"] >= 0.4 and m["lv"] < 2 and self.now - num(cool.get("mac_dn")) > 2 * H:
+            self.fix("mac_up", f"名额从 {cur} 加到 {min(lim, cur + 2)}", f"名额一直满着，内存还剩 {m['free']:.0%}", lambda: put(min(lim, cur + 2)), cool=1700)
+
     def check_tip(self, lv, m):
         if lv != "r":
             return
@@ -588,6 +635,8 @@ class Guard:
             self.fix("tip", "小费改成自动跟价" if new.get("tip_max") == ov.get("tip_max") else f"小费上限从 {cap} 抬到 {new['tip_max']}",
                      f"开通道的交易只有 {m['inblock']:.0%} 进了区块", lambda: jsave(self.base / "mt-overrides.json", new, 2),
                      undo={"f": "mt-overrides.json", "keys": {k: ov.get(k) for k in ("tip_auto", "tip_max")}}, cool=6 * H, watch={"m": "inblock", "after": 2 * H})
+        elif (lambda p: len(p) >= 5 and want > 0 and sorted(p)[len(p) // 2] < want * 0.9)([num(x[1]) for k in ("hit", "miss") for x in tm.get(k) or [] if isinstance(x, list) and len(x) >= 2 and self.now * 1000 - num(x[0]) < H * 1000]):
+            self.items[-1]["note"] = f"我们付的小费比行情（{want:.3f}）低，自动跟价没跟上，要查"      # 12-31：链升级后封顶没了，旧公式把价压低，当时误报成“修不了”
         else:
             i = self.items[-1]
             i["note"] = "小费已经跟上行情，是链上太挤，修不了"
@@ -617,6 +666,9 @@ class Guard:
                 self.need.append(f"自动修过“{d.get('what')}”，没好，要查")
             self.log({"ev": "recheck", "what": d.get("what"), "res": d["res"]})
 
+    def fleet_recent(self, F, hours):
+        return [r for r in F.rec if self.now - hours * H < r["b"] <= self.now]
+
     # —— 总流程
     def run(self):
         self.check_conf()
@@ -634,13 +686,21 @@ class Guard:
 
         def high(v, ln):
             return "g" if v is None or v <= ln[0] else "y" if v <= ln[1] else "r"
+        self.live = F.live
         occ = F.live / max(slots, 1)
-        l_slot = self.item("slots", "推理名额", f"{F.live}/{slots} 个在用", low(occ, L["slots"]))
+        l_slot = self.item("slots", "推理名额", f"{F.live}/{slots} 个在用" if F.live <= slots else f"{slots} 个满了，另有 {F.live - slots} 个在等空位", low(occ, L["slots"]))
         self.mem["idle"] = (int(self.mem.get("idle") or 0) + 1) if occ < L["slots"][1] else 0
         l_v = self.item("voucher", "每小时凭证", f"{m['v_h']:.1f}（正常线 {L['voucher'][0] * slots:.0f}）", low(m["v_h"] / slots, L["voucher"]))
         l_ok = self.item("ok_rate", "开成后做成", "-" if m["ok_rate"] is None else f"{m['ok_rate']:.0%}（{m['ok']}/{m['opened']}）", low(m["ok_rate"] if m["opened"] >= 15 else None, L["ok_rate"]))
         self.item("waste", "白占的名额时间", "-" if m["waste"] is None else f"{m['waste']:.0%}", high(m["waste"], L["waste"]))
         l_in = self.item("inblock", "交易进块", "-" if m["inblock"] is None else f"{m['inblock']:.0%}", low(m["inblock"] if m["tried"] >= 20 else None, L["inblock"]))
+        pre = [r for r in self.fleet_recent(F, 1) if r["k"] == "none"]      # 12-30：报价信箱 503，一小时里七八成的单子开单前就失败，“开成后做成”“交易进块”都看不出来
+        n1 = len(self.fleet_recent(F, 1))
+        if n1 >= 20:
+            top = Counter(r["m"] for r in pre).most_common(1)
+            lv = self.item("pre", "开单前就失败", f"{len(pre)}/{n1}（{len(pre) / n1:.0%}）", high(len(pre) / n1, L["pre"]), f"最多的是：{top[0][0]}（{top[0][1]} 次）" if top else "")
+            if lv == "r":
+                self.need.append(f"近 1 小时开单前就失败 {len(pre)}/{n1}，最多的是“{top[0][0]}”{top[0][1]} 次，要查")
         self.check_tip(l_in, m)
         if m["vpf"] is not None:
             self.item("vpf", "每 100 FLOP 换到凭证", f"{m['vpf'] * 100:.1f}", low(m["vpf"] if m["spent"] > 100 else None, L["vpf"]))

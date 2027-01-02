@@ -128,7 +128,25 @@ SER = {k: [0.0] * SER_N for k in ("ok", "ch", "spent", "waste", "v", "claims", "
 VBIN = [0.005, 0.02, 0.05, 0.1]           # 单笔凭证的分档
 vhist = [0] * (len(VBIN) + 1)
 AB = {}                                   # 对比试验分组（settlements 的 mt.ab）
-bal_total = 0.0
+bal_total = bal_paused = 0.0
+race_from = None                          # 抢位子白付的手续费从什么时候开始有记录
+
+
+def known_bal(w, p, blk):
+    """这个钱包最后一次真读到的余额：最后一轮没读到（网络断了一下）就往前找，别当成 0。"""
+    m = re.search(r"当前余额：([\d.]+)", blk)
+    if m:
+        return num(m[1])
+    b = (jload(os.path.join(BASE, "status", w + ".json"), {}) or {}).get("balance")
+    if b is not None:
+        return num(b)
+    try:
+        with open(os.path.join(p, "run.log"), "rb") as f:
+            f.seek(max(0, os.path.getsize(os.path.join(p, "run.log")) - 60000))
+            a = re.findall(r"当前余额：([\d.]+)", f.read().decode("utf-8", "replace"))
+        return num(a[-1]) if a else 0.0
+    except OSError:
+        return 0.0
 
 
 def slot(t):
@@ -155,20 +173,22 @@ def in_session(p, last_rec):
     return a > (last_rec.timestamp() if last_rec else 0) and NOW.timestamp() - b < 2700
 
 
-for w in wallets:
+for w in wallets + sorted(PAUSED):        # 2027-01-02：停着的地址也有余额、凭证和当天的记录，合计里要算；“卡在哪”和个数只看在跑的
     p = os.path.join(W, w)
     st = jload(os.path.join(p, "state.json"), {}) or {}
     vc = st.get("voucher_cache") if isinstance(st.get("voucher_cache"), dict) else {}
     if vc.get("v") is not None:
         vnow[w] = num(vc.get("v"))
     rt, blk = tail_report(os.path.join(p, "run.log"))
-    if rt and rt >= h1:
+    if rt and rt >= h1 and w not in PAUSED:
         reported1 += 1
     inf = (re.findall(r"^推理：(.*)$", blk, re.M) or [""])[-1]
     fau = (re.findall(r"^领水：(.*)$", blk, re.M) or [""])[0]
     stg = (re.findall(r"^阶段：(.*)$", blk, re.M) or [""])[-1]
-    bal = num((re.search(r"当前余额：([\d.]+)", blk) or [None, None])[1])
+    bal = known_bal(w, p, blk)
     bal_total += bal
+    if w in PAUSED:
+        bal_paused += bal
     if "CLI 版本太旧" in blk and rt and rt >= h1:
         cli_old_w += 1
     # 推理记录
@@ -223,6 +243,19 @@ for w in wallets:
             if m and ok:
                 mt.append(m)
     # 阶段
+    if w in PAUSED:
+        for x in (jload(os.path.join(p, "last-claim.json"), {}) or {}).get("history") or []:
+            t = ptime(x.get("time")) if isinstance(x, dict) else None
+            i_ = slot(t) if t else None
+            if i_ is not None:
+                SER["asks"][i_] += 1
+                if x.get("result") == "success":
+                    SER["claims"][i_] += 1; SER["amt"][i_] += num(x.get("amount"))
+            if t and t >= h24 and x.get("result") == "success":
+                claims["n24"] += 1; claims["amt24"] += num(x.get("amount"))
+                if t >= h1:
+                    claims["n1"] += 1; claims["amt1"] += num(x.get("amount"))
+        continue
     if "还没领到第一次水" in stg:
         sg = "未领水"
     elif "救不回来" in stg:
@@ -288,6 +321,25 @@ for w in wallets:
         old_state[fau_cat(fau)] += 1
 
 N = len(wallets)
+# 抢位子没抢到、一条通道也没开成的：手续费照付，但不在 settlements 里（flop_agent v64 起记在 race-loss.jsonl）
+race1 = race24 = 0.0; race_n1 = 0
+try:
+    with open(os.path.join(BASE, "race-loss.jsonl"), encoding="utf-8", errors="replace") as f:
+        for ln in f:
+            try:
+                x = json.loads(ln); t = datetime.fromtimestamp(float(x["t"]), timezone.utc); fee = num(x.get("fee"))
+            except (ValueError, KeyError, TypeError):
+                continue
+            race_from = min(race_from, t) if race_from else t
+            i_ = slot(t)
+            if i_ is not None:
+                SER["spent"][i_] += fee; SER["waste"][i_] += fee
+            if t >= h24:
+                race24 += fee; S["spent24"] += fee
+            if t >= h1:
+                race1 += fee; race_n1 += int(x.get("n") or 1); S["spent1"] += fee; S["waste1"] += fee; waste1["抢位子没抢到"] += fee; fail1["抢位子没抢到"] += int(x.get("n") or 1)
+except OSError:
+    pass
 # 凭证快照
 snap_p = os.path.join(BASE, "report-voucher-snapshots.json")
 snaps = jload(snap_p, []) or []
@@ -314,7 +366,8 @@ d24, span24 = delta_since(24)
 snaps.append({"t": NOW.isoformat(timespec="seconds"), "v": {w: round(v, 6) for w, v in vnow.items()}})
 snaps = [x for x in snaps if ptime(x["t"]) >= NOW - timedelta(hours=30)]
 try:
-    if NOSNAP:
+    last_ = max((ptime(x["t"]) for x in snaps[:-1]), default=None)
+    if NOSNAP and last_ and NOW - last_ < timedelta(minutes=50):      # 只读的那几次也补：离上一份满 50 分钟就写（以前定时推送一律不写，三台新 Mac 一直没有“链上新增”）
         raise OSError("nosnap")
     tmp = snap_p + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -428,15 +481,16 @@ def tip_note():
         t = datetime.now().timestamp() * 1000
         got = lambda k, m: [x for x in d.get(k) or [] if 0 <= t - x[0] < m * 60000]  # noqa: E731
         med = lambda a: (sorted(a)[(len(a) - 1) // 2] + sorted(a)[len(a) // 2]) / 2  # noqa: E731
-        top, s, s10, hit, miss = float(o.get("tip_max") or 0.2), got("s", 40), got("s", 10), got("hit", 60), got("miss", 60)
+        top, s, s10, hit, miss = float(o.get("tip_max") or 0.3), got("s", 40), got("s", 10), got("hit", 60), got("miss", 60)
         if not s:
             return "小费：最近 40 分钟没有行情", ""
         fl = max(med([x[1] for x in s10]) if s10 else 0, med([x[1] for x in s]))
         cap = (d.get("sat") or {}).get("open")                     # 封顶线：小费付到这里就满分了，再多付也不会更靠前
+        real = fl                                                  # 真实行情；2027-01-01 起大家抢位子都付 1 以上，封顶线只剩判断排不排得进的用处
         fl = min(fl, cap) if cap else fl
         pay = med([x[1] for x in hit[-15:]]) if hit else None
         n = len(hit) + len(miss)
-        line = f"小费：现在的门槛 {fl:.3f}" + (f"，我们付 {pay:.3f}" if pay is not None else "") + f"（上限 {top:g}）" + (f"；1h 开通道进块 {len(hit)}/{n}（{pct(len(hit), n)}）" if n else "")
+        line = f"小费：别人付的中位数 {real:.2f}" + (f"，我们付 {pay:.3f}" if pay is not None else "") + f"（上限 {top:g}）" + (f"；1h 开通道进块 {len(hit)}/{n}（{pct(len(hit), n)}）" if n else "")
         if fl >= top:
             return line, f"开通道的小费门槛 {fl:.2f} 已经超过上限 {top:g}：先不开通道了，要不要提高上限得你决定"
         if len(miss) >= 10 and len(miss) > len(hit):
@@ -638,7 +692,8 @@ DATA = {
                 "turns_avg": round(sum(num(m.get("turns")) for m in mt) / len(mt), 2) if mt else None,
                 "stops": collections.Counter(str(m.get("stop")) for m in mt).most_common(4),
                 "cap_median": _med([num(m.get("cap")) for m in mt if m.get("cap")]), "total": round(sum(vnow.values()), 4)},
-    "balance": round(bal_total, 2),
+    "balance": round(bal_total, 2), "balance_paused": round(bal_paused, 2), "paused": len(PAUSED),
+    "race": {"n1": race_n1, "fee1": round(race1, 2), "fee24": round(race24, 2), "from": race_from.isoformat(timespec="seconds") if race_from else None},
     "series": {"t0": SER0.isoformat(timespec="seconds"), "n": SER_N, **{k: [round(x, 5) if k in ("v", "spent", "waste", "amt") else int(x) for x in v] for k, v in SER.items()}},
     "vhist": {"edges": VBIN, "n": vhist},
     "ab": {k: {"ch": g["ch"], "ok": g["ok"], "v": round(g["v"], 5), "spent": round(g["spent"], 3), "ff": g["ff"], "gn_med": _med(g["gn"]),

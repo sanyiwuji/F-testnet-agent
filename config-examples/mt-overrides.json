@@ -2,12 +2,14 @@
   "h2_share": 1.0,
   "h2_ping_s": 15,
   "max_turns": 45,
-  "tip": 0.06,
+  "tip": 0.2,
   "tip_share": 1.0,
   "tip_auto": true,
-  "tip_max": 0.2,
+  "tip_max": 0.3,
   "tip_min": 0.03,
   "fast_share": 1.0,
   "fast_until": "2027-01-31T00:00:00+08:00",
-  "fast_escrow": 15
+  "fast_escrow": 15,
+  "side_min": 20,
+  "node_slim": 1.0
 }
